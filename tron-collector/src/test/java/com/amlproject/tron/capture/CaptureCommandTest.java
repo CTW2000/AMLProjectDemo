@@ -102,24 +102,40 @@ class CaptureCommandTest {
         assertTrue(first.contains("TRX 转账"), first);
 
         String second = capture(false);
-        assertTrue(second.contains("已有样例的种类"), second);
-        String wanted = second.lines().filter(l -> l.startsWith("这次要找")).findFirst().orElseThrow();
+        assertTrue(second.contains("已有样例（"), second);
+        String wanted = wantedLine(second);
         assertFalse(wanted.contains("TRX 转账"), wanted);
         assertFalse(wanted.contains("失败交易"), wanted);
-        assertTrue(wanted.contains("USDT 转账"), wanted);
+        assertTrue(wanted.contains("USDT 转账=1"), wanted);
 
         String forced = capture(true);
-        assertFalse(forced.contains("已有样例的种类"), forced);
+        assertFalse(forced.contains("已有样例（"), forced);
         assertTrue(forced.contains("挑了 2 笔"), forced);
     }
 
+    @Test
+    void perKindAsksForMoreSamplesOfKindsThatAlreadyHaveSome() throws Exception {
+        capture(false);
+        String wanted = wantedLine(capture(false, 3));
+        assertTrue(wanted.contains("TRX 转账=2"), "已有 1 笔，要 3 笔，还差 2 笔: " + wanted);
+        assertTrue(wanted.contains("USDT 转账=3"), wanted);
+    }
+
+    private static String wantedLine(String out) {
+        return out.lines().filter(l -> l.startsWith("这次要找")).findFirst().orElseThrow(() -> new AssertionError(out));
+    }
+
     private String capture(boolean all) throws Exception {
+        return capture(all, 1);
+    }
+
+    private String capture(boolean all, int perKind) throws Exception {
         ByteArrayOutputStream buf = new ByteArrayOutputStream();
         try (var node = new HttpTronNodeClient(new HttpTronNodeClient.Settings(baseUrl, baseUrl, null,
                 "TRON-PRO-API-KEY", Duration.ofSeconds(2), Duration.ofSeconds(5), 1, 1000, Duration.ZERO));
              var tronscan = new TronscanClient(baseUrl, null)) {
             new CaptureCommand(node, tronscan, new PrintStream(buf, true, StandardCharsets.UTF_8), dir)
-                    .run(78124999L, 1, all);
+                    .run(78124999L, 1, all, perKind);
         }
         return buf.toString(StandardCharsets.UTF_8);
     }

@@ -3,6 +3,7 @@ package com.amlproject.tron.node;
 import com.amlproject.tron.node.model.Block;
 import com.amlproject.tron.node.model.TransactionInfo;
 import com.amlproject.tron.node.model.contract.AccountCreateContract;
+import com.amlproject.tron.node.model.contract.CreateSmartContract;
 import com.amlproject.tron.node.model.contract.DelegateResourceContract;
 import com.amlproject.tron.node.model.contract.OtherContract;
 import com.amlproject.tron.node.model.contract.TransferAssetContract;
@@ -103,6 +104,33 @@ class HttpJsonParserTest {
         assertNull(it.callValues().get(0).tokenId(), "没有 tokenId = TRX");
         assertEquals(0L, it.callValues().get(1).amount(), "空对象 {} = 金额 0");
         assertFalse(it.rejected());
+        assertEquals("call", it.note(), "note 在 JSON 里是十六进制，解析时还原成文字");
+    }
+
+    @Test
+    void decodesFeaturedInternalTransactionNotes() throws IOException {
+        TransactionInfo info = HttpJsonParser.parseTransactionInfos(MAPPER.readTree("""
+                [{"id":"x","blockNumber":5,"internal_transactions":[
+                  {"hash":"h","caller_address":"41aa","transferTo_address":"41bb",
+                   "callValueInfo":[{"callValue":1000}],"note":"64656c65676174655265736f757263654f66456e65726779"}]}]""")).get(0);
+        assertEquals("delegateResourceOfEnergy", info.internalTransactions().get(0).note());
+    }
+
+    @Test
+    void parsesCallValueOfAContractDeployment() throws IOException {
+        // call_value 在 new_contract 里面，call_token_value 和 token_id 在外层，这是 protobuf 定义决定的
+        var c = assertInstanceOf(CreateSmartContract.class, HttpJsonParser.parseContract("CreateSmartContract",
+                MAPPER.readTree("""
+                        {"owner_address": "41f44c6939d38b42e0ecee6c2ae0aef4468167a771",
+                         "new_contract": {"bytecode": "6080", "call_value": 7000000, "name": "X"},
+                         "call_token_value": 40, "token_id": 1002000}""")));
+        assertEquals("41f44c6939d38b42e0ecee6c2ae0aef4468167a771", c.ownerAddress());
+        assertEquals(7_000_000L, c.callValue());
+        assertEquals(40L, c.callTokenValue());
+        assertEquals(1_002_000L, c.tokenId());
+        var plain = assertInstanceOf(CreateSmartContract.class, HttpJsonParser.parseContract("CreateSmartContract",
+                MAPPER.readTree("{\"owner_address\": \"41aa\", \"new_contract\": {\"bytecode\": \"6080\"}}")));
+        assertEquals(0L, plain.callValue(), "省略 = 0");
     }
 
     @Test

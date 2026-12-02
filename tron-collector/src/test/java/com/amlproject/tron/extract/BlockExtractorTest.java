@@ -2,6 +2,7 @@ package com.amlproject.tron.extract;
 
 import com.amlproject.tron.address.TronAddress;
 import com.amlproject.tron.node.BlockWithReceipts;
+import com.amlproject.tron.node.HistoryCoverage;
 import com.amlproject.tron.node.model.Block;
 import com.amlproject.tron.node.model.Transaction;
 import com.amlproject.tron.node.model.TransactionInfo;
@@ -9,6 +10,7 @@ import com.amlproject.tron.node.model.TransactionInfo.CallValue;
 import com.amlproject.tron.node.model.TransactionInfo.InternalTransaction;
 import com.amlproject.tron.node.model.TransactionInfo.Log;
 import com.amlproject.tron.node.model.contract.Contract;
+import com.amlproject.tron.node.model.contract.CreateSmartContract;
 import com.amlproject.tron.node.model.contract.DelegateResourceContract;
 import com.amlproject.tron.node.model.contract.OtherContract;
 import com.amlproject.tron.node.model.contract.TransferAssetContract;
@@ -19,6 +21,7 @@ import org.junit.jupiter.api.Test;
 import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -55,8 +58,12 @@ class BlockExtractorTest {
         }
 
         BlockExtraction extract() {
+            return extract(HistoryCoverage.FULL);
+        }
+
+        BlockExtraction extract(HistoryCoverage coverage) {
             Block b = new Block(BLOCK, "hash", "parent", TIME, null, txs);
-            return new BlockExtractor().extract(BlockWithReceipts.of(b, infos));
+            return new BlockExtractor(coverage).extract(BlockWithReceipts.of(b, infos));
         }
     }
 
@@ -76,6 +83,18 @@ class BlockExtractorTest {
 
     static TriggerSmartContract callUsdt() {
         return new TriggerSmartContract(A_HEX, USDT_HEX, "a9059cbb", 0, 0, 0);
+    }
+
+    /** 一条内部交易。note 用节点解码后的文字，如 call。 */
+    static InternalTransaction internal(String note, String from, String to, long trx) {
+        return new InternalTransaction("i", from, to, List.of(new CallValue(trx, null)), note, false);
+    }
+
+    /** 一笔合约调用，回执里带这些内部交易。 */
+    static BlockExtraction callWithInternals(InternalTransaction... internals) {
+        Builder b = new Builder();
+        b.tx("SUCCESS", callUsdt(), receipt(0, false, List.of(), List.of(internals)));
+        return b.extract();
     }
 
     @Test
@@ -156,6 +175,30 @@ class BlockExtractorTest {
     }
 
     @Test
+    void defaultContractRetInOldBlocksCountsAsSuccess() {
+        Builder b = new Builder();
+        b.tx("DEFAULT", new TransferContract(A_HEX, B_HEX, 5), receipt(0, false, List.of(), List.of()));
+        BlockExtraction r = b.extract();
+        assertEquals(1, r.transfers().size());
+        assertTrue(r.transactions().get(0).success());
+    }
+
+    @Test
+    void negativeAmountFailsTheBlock() {
+        // 创世块里有 Long.MIN_VALUE 这样的初始分配，不能当成一笔转账写进去
+        Builder b = new Builder().ok(new TransferContract(A_HEX, B_HEX, Long.MIN_VALUE));
+        IllegalStateException e = assertThrows(IllegalStateException.class, b::extract);
+        assertTrue(e.getMessage().contains("负数"), e.getMessage());
+    }
+
+    @Test
+    void trc10NameFromBeforeTheProposalIsNotStoredAsAnId() {
+        Builder b = new Builder().ok(new TransferAssetContract(A_HEX, B_HEX, "BitTorrent", 5));
+        IllegalStateException e = assertThrows(IllegalStateException.class, b::extract);
+        assertTrue(e.getMessage().contains("代币名"), e.getMessage());
+    }
+
+    @Test
     void callValueIsATrxTransferToTheContract() {
         BlockExtraction r = new Builder()
                 .ok(new TriggerSmartContract(A_HEX, USDT_HEX, "", 3_000_000, 40, 1002000)).extract();
@@ -171,23 +214,93 @@ class BlockExtractorTest {
     }
 
     @Test
+    void callTokenValueWithoutTokenIdFailsTheBlock() {
+        Builder b = new Builder().ok(new TriggerSmartContract(A_HEX, USDT_HEX, "", 0, 40, 0));
+        IllegalStateException e = assertThrows(IllegalStateException.class, b::extract);
+        assertTrue(e.getMessage().contains("代币 ID"), e.getMessage());
+    }
+
+    @Test
+    void deployingAContractWithCallValueSendsTrxToTheNewContract() {
+        // 部署交易本身不知道新合约的地址，地址在回执的 contract_address 里
+        TransactionInfo info = new TransactionInfo("tx0", BLOCK, TIME, 0, false, null, B_HEX, List.of(), List.of());
+        Builder b = new Builder();
+        b.tx("SUCCESS", new CreateSmartContract(A_HEX, 7_000_000, 0, 0), info);
+        BlockExtraction r = b.extract();
+        assertEquals(1, r.transfers().size());
+        Transfer t = r.transfers().get(0);
+        assertEquals(TransferType.TRX, t.type());
+        assertEquals(A, t.fromAddress());
+        assertEquals(B, t.toAddress());
+        assertEquals(BigInteger.valueOf(7_000_000), t.amountRaw());
+        assertEquals("CreateSmartContract", r.transactions().get(0).contractType());
+        assertEquals(B, r.transactions().get(0).targetAddress(), "部署交易的对象是新合约");
+    }
+
+    @Test
+    void deployingWithoutCallValueIsNotATransfer() {
+        TransactionInfo info = new TransactionInfo("tx0", BLOCK, TIME, 0, false, null, B_HEX, List.of(), List.of());
+        Builder b = new Builder();
+        b.tx("SUCCESS", new CreateSmartContract(A_HEX, 0, 0, 0), info);
+        assertTrue(b.extract().transfers().isEmpty());
+    }
+
+    @Test
     void internalTransactionsSkipRejectedAndZeroValues() {
         List<InternalTransaction> internals = List.of(
-                new InternalTransaction("i1", USDT_HEX, B_HEX, List.of(new CallValue(2_000_000, null)), "63616c6c", false),
-                new InternalTransaction("i2", USDT_HEX, B_HEX, List.of(new CallValue(9, null)), null, true),
-                new InternalTransaction("i3", USDT_HEX, A_HEX, List.of(new CallValue(0, null)), null, false),
+                new InternalTransaction("i1", USDT_HEX, B_HEX, List.of(new CallValue(2_000_000, null)), "call", false),
+                new InternalTransaction("i2", USDT_HEX, B_HEX, List.of(new CallValue(9, null)), "call", true),
+                new InternalTransaction("i3", USDT_HEX, A_HEX, List.of(new CallValue(0, null)), "call", false),
                 new InternalTransaction("i4", USDT_HEX, A_HEX,
-                        List.of(new CallValue(5, null), new CallValue(6, "1002000")), null, false));
+                        List.of(new CallValue(5, null), new CallValue(6, "1002000")), "call", false));
         Builder b = new Builder();
         b.tx("SUCCESS", callUsdt(), receipt(0, false, List.of(), internals));
         List<Transfer> ts = b.extract().transfers();
         assertEquals(3, ts.size(), "被回滚的和金额为 0 的不算");
-        assertEquals(List.of(0, 1, 2), ts.stream().map(Transfer::logIndex).toList(), "同一笔交易内编号不重复");
+        assertEquals(List.of(0, 30, 31), ts.stream().map(Transfer::logIndex).toList(),
+                "编号 = 原始下标 × 10 + 金额序号，跳过的条目不影响后面的编号");
         assertTrue(ts.stream().allMatch(t -> t.type() == TransferType.INTERNAL));
         assertEquals(USDT, ts.get(0).fromAddress());
         assertEquals(B, ts.get(0).toAddress());
         assertEquals("TRX", ts.get(1).token());
         assertEquals("1002000", ts.get(2).token());
+    }
+
+    @Test
+    void createAndSuicideInternalTransactionsAreTransfers() {
+        BlockExtraction r = callWithInternals(internal("create", USDT_HEX, B_HEX, 3),
+                internal("suicide", USDT_HEX, A_HEX, 4),
+                internal("withdrawExpireUnfreezeWhileSuiciding", USDT_HEX, A_HEX, 5));
+        assertEquals(List.of(3L, 4L, 5L), r.transfers().stream().map(t -> t.amountRaw().longValueExact()).toList());
+    }
+
+    @Test
+    void stakingAndDelegationInsideContractsAreCountedNotTransferred() {
+        // 合约里质押 1000 TRX、代理能量：金额是质押或代理的数量，钱没有离开合约
+        BlockExtraction r = callWithInternals(internal("freezeBalanceV2ForEnergy", USDT_HEX, USDT_HEX, 1_000_000_000),
+                internal("delegateResourceOfEnergy", USDT_HEX, B_HEX, 500_000_000),
+                internal("delegateResourceOfEnergy", USDT_HEX, A_HEX, 500_000_000),
+                internal("call", USDT_HEX, B_HEX, 1));
+        assertEquals(1, r.transfers().size(), "只有 call 那条是转账");
+        assertEquals(Map.of("delegateResourceOfEnergy", 2, "freezeBalanceV2ForEnergy", 1),
+                r.stats().nonTransferInternalTx());
+    }
+
+    @Test
+    void unknownInternalNoteWithValueFailsTheBlock() {
+        IllegalStateException e = assertThrows(IllegalStateException.class,
+                () -> callWithInternals(internal("somethingNew", USDT_HEX, B_HEX, 5)));
+        assertTrue(e.getMessage().contains("somethingNew"), e.getMessage());
+        assertTrue(callWithInternals(internal("somethingNew", USDT_HEX, B_HEX, 0)).transfers().isEmpty(),
+                "不认识但没动钱的，跳过就行");
+    }
+
+    @Test
+    void blocksBeforeTheSourceRecordedInternalTransactionsAreFlagged() {
+        Builder b = new Builder().ok(new TransferContract(A_HEX, B_HEX, 1));
+        assertTrue(b.extract().internalTxRecorded());
+        assertTrue(b.extract(new HistoryCoverage(0, BLOCK)).internalTxRecorded(), "边界那个块本身有");
+        assertFalse(b.extract(new HistoryCoverage(0, BLOCK + 1)).internalTxRecorded());
     }
 
     @Test
@@ -246,7 +359,7 @@ class BlockExtractorTest {
         Builder b = new Builder();
         b.tx("SUCCESS", new TriggerSmartContract(A_HEX, USDT_HEX, "", 1, 0, 0), receipt(0, false,
                 List.of(transferLog(USDT_HEX, A_HEX, B_HEX, 3), transferLog(USDT_HEX, B_HEX, A_HEX, 4)),
-                List.of(new InternalTransaction("i", USDT_HEX, B_HEX, List.of(new CallValue(9, null)), null, false))));
+                List.of(internal("call", USDT_HEX, B_HEX, 9))));
         b.ok(new TransferContract(A_HEX, B_HEX, 1));
         BlockExtraction r = b.extract();
         assertEquals(List.of("0:TRX:-1", "0:TRC20:0", "0:TRC20:1", "0:INTERNAL:0", "1:TRX:-1"),

@@ -61,6 +61,16 @@ class AppConfigTest {
     }
 
     @Test
+    void historyCoverageDefaultsToFullAndAcceptsUnderscores() throws IOException {
+        AppConfig d = AppConfig.load(dir.resolve("missing.properties"), Map.of());
+        assertEquals(0L, d.getLong("node.history.receipts-from-block"));
+        assertEquals(0L, d.getLong("node.history.internal-tx-from-block"));
+        Path local = dir.resolve("history.properties");
+        Files.writeString(local, "node.history.internal-tx-from-block=61_639_105\n");
+        assertEquals(61_639_105L, AppConfig.load(local, Map.of()).getLong("node.history.internal-tx-from-block"));
+    }
+
+    @Test
     void finalityDefaultsToSolidityAndCanBeSwitchedByEnvironment() {
         assertEquals("solidity", AppConfig.load(dir.resolve("missing.properties"), Map.of())
                 .getString("node.http.finality"));

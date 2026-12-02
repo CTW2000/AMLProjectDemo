@@ -89,6 +89,7 @@ public final class App {
         int scan = 20;
         boolean withTronscan = true;
         boolean all = false;
+        int perKind = 1;
         java.nio.file.Path dir = java.nio.file.Path.of("src", "test", "resources", "fixtures", "real");
         for (int i = 1; i < args.length; i++) {
             switch (args[i]) {
@@ -102,11 +103,15 @@ public final class App {
                 }
                 case "--no-tronscan" -> withTronscan = false;
                 case "--all" -> all = true;
+                case "--per-kind" -> perKind = (int) parseLong(args, ++i, "--per-kind");
                 default -> throw new IllegalArgumentException("capture 不认识的参数: " + args[i]);
             }
         }
         if (scan < 1 || scan > 200) {
             throw new IllegalArgumentException("--scan 取值 1–200（每个块要 2 次请求）");
+        }
+        if (perKind < 1 || perKind > 10) {
+            throw new IllegalArgumentException("--per-kind 取值 1–10");
         }
         AppConfig config = AppConfig.load();
         out.println("配置: " + config.localFileStatus());
@@ -119,7 +124,7 @@ public final class App {
                             config.getOptionalString("tronscan.api-key"))
                     : null;
             try {
-                return new CaptureCommand(http, tronscan, out, dir).run(block, scan, all) ? 0 : 1;
+                return new CaptureCommand(http, tronscan, out, dir).run(block, scan, all, perKind) ? 0 : 1;
             } finally {
                 if (tronscan != null) {
                     tronscan.close();
@@ -213,6 +218,7 @@ public final class App {
                     --scan <数量>    最多找多少个块（默认 20）
                     --out <目录>     存到哪里（默认 src/test/resources/fixtures/real）
                     --no-tronscan    不取 Tronscan 对照数据
+                    --per-kind <数量> 每种交易要几笔样例（默认 1，最多 10）
                     --all            已有样例的种类也重新抓
                   coverage           实测数据源的历史数据从哪个块开始完整（回执、内部交易）
                     --from <块号>    范围起点（默认 0）

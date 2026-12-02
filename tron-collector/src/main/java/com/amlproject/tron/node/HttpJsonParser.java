@@ -8,6 +8,7 @@ import com.amlproject.tron.node.model.TransactionInfo.InternalTransaction;
 import com.amlproject.tron.node.model.TransactionInfo.Log;
 import com.amlproject.tron.node.model.contract.AccountCreateContract;
 import com.amlproject.tron.node.model.contract.Contract;
+import com.amlproject.tron.node.model.contract.CreateSmartContract;
 import com.amlproject.tron.node.model.contract.DelegateResourceContract;
 import com.amlproject.tron.node.model.contract.FreezeBalanceV2Contract;
 import com.amlproject.tron.node.model.contract.OtherContract;
@@ -87,6 +88,9 @@ public final class HttpJsonParser {
             case "TriggerSmartContract" -> new TriggerSmartContract(owner, text(v, "contract_address"),
                     text(v, "data"), v.path("call_value").asLong(0), v.path("call_token_value").asLong(0),
                     v.path("token_id").asLong(0));
+            case "CreateSmartContract" -> new CreateSmartContract(owner,
+                    v.path("new_contract").path("call_value").asLong(0), v.path("call_token_value").asLong(0),
+                    v.path("token_id").asLong(0));
             case "DelegateResourceContract" -> new DelegateResourceContract(owner, text(v, "receiver_address"),
                     resource(v), v.path("balance").asLong(0), v.path("lock").asBoolean(false),
                     v.path("lock_period").asLong(0));
@@ -111,6 +115,11 @@ public final class HttpJsonParser {
      * 例如 "31303032303030" 解码后是 "1002000"。解不开（不是合法十六进制）时原样返回，交给上层统计异常。
      */
     static String decodeAssetName(String hex) {
+        return decodeHexText(hex);
+    }
+
+    /** 十六进制编码的 UTF-8 文本解码；不是合法十六进制时原样返回。 */
+    static String decodeHexText(String hex) {
         if (hex == null) {
             return null;
         }
@@ -164,7 +173,7 @@ public final class HttpJsonParser {
                     text(it, "caller_address"),
                     text(it, "transferTo_address"),
                     values,
-                    text(it, "note"),
+                    decodeHexText(text(it, "note")), // "63616c6c" → "call"
                     it.path("rejected").asBoolean(false)));
         }
 

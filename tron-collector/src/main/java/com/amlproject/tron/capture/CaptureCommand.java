@@ -2,6 +2,7 @@ package com.amlproject.tron.capture;
 
 import com.amlproject.tron.extract.BlockExtraction;
 import com.amlproject.tron.extract.BlockExtractor;
+import com.amlproject.tron.extract.KnownTokens;
 import com.amlproject.tron.extract.Transfer;
 import com.amlproject.tron.extract.TransferType;
 import com.amlproject.tron.extract.TxSummary;
@@ -46,7 +47,7 @@ import java.util.function.BiPredicate;
  */
 public final class CaptureCommand {
 
-    static final String USDT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+    static final String USDT = KnownTokens.USDT;
     static final String FAILED = "失败交易";
 
     /** 要找的交易种类：标签 → 判断条件。按这个顺序挑，每种挑第一笔。 */
@@ -95,30 +96,44 @@ public final class CaptureCommand {
         return labels;
     }
 
-    /**
-     * 从 lastBlock 往前最多扫 scan 个块，每种交易挑一笔。
-     *
-     * @param all 为 false 时，输出目录里已有样例的种类不再重复抓，只补缺的
-     * @return 是否成功（写出了样例，或者样例本来就齐全）
-     */
+    /** 每种交易挑一笔，已有样例的种类不重复抓。 */
     public boolean run(Long lastBlock, int scan, boolean all) throws IOException, InterruptedException {
+        return run(lastBlock, scan, all, 1);
+    }
+
+    /**
+     * 从 lastBlock 往前最多扫 scan 个块，每种交易挑 perKind 笔。
+     *
+     * @param all     为 false 时，输出目录里已有的样例也算数，只补不够的
+     * @param perKind 每种交易要几笔样例
+     * @return 是否成功（写出了样例，或者样例本来就够了）
+     */
+    public boolean run(Long lastBlock, int scan, boolean all, int perKind) throws IOException, InterruptedException {
         Files.createDirectories(outDir);
-        Set<String> missing = new LinkedHashSet<>(categoryLabels());
+        Map<String, Integer> missing = new LinkedHashMap<>();
+        Map<String, Integer> covered = all ? Map.of() : coveredLabels(outDir);
+        for (String label : categoryLabels()) {
+            int need = perKind - covered.getOrDefault(label, 0);
+            if (need > 0) {
+                missing.put(label, need);
+            }
+        }
         if (!all) {
-            Set<String> covered = coveredLabels(outDir);
-            missing.removeAll(covered);
             if (!covered.isEmpty()) {
-                out.println("已有样例的种类（不重复抓，加 --all 可全部重抓）: " + covered);
+                out.println("已有样例（种类=笔数，不重复抓，加 --all 可全部重抓）: " + covered);
             }
             if (missing.isEmpty()) {
-                out.println("✓ 每种交易都已经有样例了。");
+                out.println("✓ 每种交易都已经有 " + perKind + " 笔样例了。");
                 return true;
             }
-            out.println("这次要找: " + missing);
+            out.println("这次要找（种类=还差几笔）: " + missing);
         }
         long last = lastBlock != null ? lastBlock : client.latestSolidifiedBlockNumber();
         int written = 0;
         for (long n = last; n > last - scan && n >= 0 && !missing.isEmpty(); n--) {
+            if (!all && Files.exists(outDir.resolve("manifest-" + n + ".json"))) {
+                continue; // 这个块已经有样例文件，重写会把之前挑的交易冲掉
+            }
             RawBlock raw;
             try {
                 raw = client.fetchRaw(n);
@@ -126,7 +141,7 @@ public final class CaptureCommand {
                 out.printf("✗ 块 %,d 取数失败: %s%n", n, e.getMessage());
                 return false;
             }
-            BlockExtraction extraction = new BlockExtractor().extract(raw.parsed());
+            BlockExtraction extraction = new BlockExtractor(client.historyCoverage()).extract(raw.parsed());
             Map<Integer, List<String>> picked = pick(raw, extraction, missing);
             if (!picked.isEmpty()) {
                 write(n, raw, picked);
@@ -134,15 +149,15 @@ public final class CaptureCommand {
             }
         }
         out.println();
-        out.println(missing.isEmpty() ? "✓ 每种交易都找到了样例。"
-                : "⚠ 这些种类在扫描范围内没找到（可加大 --scan 再试）: " + missing);
+        out.println(missing.isEmpty() ? "✓ 每种交易的样例都够了。"
+                : "⚠ 这些种类在扫描范围内没找够（种类=还差几笔，可加大 --scan 再试）: " + missing);
         out.printf("共写出 %d 个块的样例到 %s，本次向节点发出 %d 次请求。%n", written, outDir, client.requestCount());
         return written > 0;
     }
 
-    /** 读输出目录里已有的 manifest-*.json，收集已经有样例的种类。 */
-    static Set<String> coveredLabels(Path dir) throws IOException {
-        Set<String> covered = new LinkedHashSet<>();
+    /** 读输出目录里已有的 manifest-*.json，统计每种交易已有几笔样例。 */
+    static Map<String, Integer> coveredLabels(Path dir) throws IOException {
+        Map<String, Integer> covered = new LinkedHashMap<>();
         if (!Files.isDirectory(dir)) {
             return covered;
         }
@@ -153,14 +168,15 @@ public final class CaptureCommand {
         ObjectMapper reader = new ObjectMapper();
         for (Path p : manifests) {
             for (JsonNode item : reader.readTree(p.toFile())) {
-                item.path("labels").forEach(l -> covered.add(l.asText()));
+                item.path("labels").forEach(l -> covered.merge(l.asText(), 1, Integer::sum));
             }
         }
         return covered;
     }
 
-    /** 在一个块里为还缺的种类各挑第一笔，返回 块内序号 → 标签。 */
-    private static Map<Integer, List<String>> pick(RawBlock raw, BlockExtraction extraction, Set<String> missing) {
+    /** 在一个块里为还缺的种类挑样例（每笔交易按顺序看），返回 块内序号 → 标签。 */
+    private static Map<Integer, List<String>> pick(RawBlock raw, BlockExtraction extraction,
+                                                   Map<String, Integer> missing) {
         List<Transaction> txs = raw.parsed().block().transactions();
         Map<Integer, List<Transfer>> transfersByTx = new TreeMap<>();
         for (Transfer t : extraction.transfers()) {
@@ -171,12 +187,14 @@ public final class CaptureCommand {
             Transaction tx = txs.get(i);
             List<Transfer> ts = transfersByTx.getOrDefault(i, List.of());
             TxSummary summary = extraction.transactions().get(i);
-            for (String label : List.copyOf(missing)) {
+            for (String label : List.copyOf(missing.keySet())) {
                 boolean hit = label.equals(FAILED) ? !summary.success()
                         : summary.success() && CATEGORIES.get(label).test(tx, ts);
                 if (hit) {
                     picked.computeIfAbsent(i, k -> new ArrayList<>()).add(label);
-                    missing.remove(label);
+                    if (missing.merge(label, -1, Integer::sum) <= 0) {
+                        missing.remove(label);
+                    }
                 }
             }
         }

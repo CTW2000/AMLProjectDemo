@@ -1,5 +1,7 @@
 package com.amlproject.tron.probe;
 
+import com.amlproject.tron.extract.KnownTokens;
+
 import com.amlproject.tron.address.TronAddress;
 import com.amlproject.tron.node.BlockWithReceipts;
 import com.amlproject.tron.node.NodeException;
@@ -38,9 +40,9 @@ public final class ProbeCommand {
     /** TRC20 Transfer(address,address,uint256) 事件签名的 Keccak-256 哈希，和以太坊 ERC20 相同。 */
     static final String TRANSFER_TOPIC = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
     /** USDT-TRC20 合约地址（Base58 与日志里的 20 字节十六进制写法）。 */
-    static final String USDT_BASE58 = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
-    static final String USDT_LOG_HEX = "a614f803b6fd780986a42c78ec9c7f77e6ded13c";
-    static final int USDT_DECIMALS = 6;
+    static final String USDT_BASE58 = KnownTokens.USDT;
+    static final String USDT_LOG_HEX = KnownTokens.USDT_LOG_HEX;
+    static final int USDT_DECIMALS = KnownTokens.USDT_DECIMALS;
     /** 第 6 项检查用的早期块（2018 年）。Lite FullNode 只保留最近 65,536 个块，取不到它。 */
     static final long HISTORY_BLOCK = 1_000_000L;
     /** 最新固化块偶尔在服务商的另一台后端节点上还没有，此时往前退几个块再试。 */

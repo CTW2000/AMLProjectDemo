@@ -16,7 +16,7 @@ package com.amlproject.tron.node.model.contract;
  * 不认识的类型统一落到 {@link OtherContract}，只记类型名，便于统计「还有哪些类型没解析」。
  */
 public sealed interface Contract permits TransferContract, TransferAssetContract, TriggerSmartContract,
-        DelegateResourceContract, UnDelegateResourceContract, AccountCreateContract,
+        CreateSmartContract, DelegateResourceContract, UnDelegateResourceContract, AccountCreateContract,
         FreezeBalanceV2Contract, UnfreezeBalanceV2Contract, OtherContract {
 
     /** 交易类型名，如 TransferContract。 */

@@ -22,17 +22,18 @@ import java.util.TreeMap;
  */
 public final class ParseCommand {
 
-    static final String USDT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+    static final String USDT = KnownTokens.USDT;
     private static final DateTimeFormatter TIME_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("UTC"));
 
     private final TronNodeClient client;
     private final PrintStream out;
-    private final BlockExtractor extractor = new BlockExtractor();
+    private final BlockExtractor extractor;
 
     public ParseCommand(TronNodeClient client, PrintStream out) {
         this.client = client;
         this.out = out;
+        this.extractor = new BlockExtractor(client.historyCoverage());
     }
 
     /**
@@ -70,6 +71,8 @@ public final class ParseCommand {
         int malformed = 0;
         Map<TransferType, Integer> byType = new EnumMap<>(TransferType.class);
         Map<String, Integer> unparsed = new TreeMap<>();
+        Map<String, Integer> nonTransferInternal = new TreeMap<>();
+        int blocksWithoutInternalTx = 0;
         Map<String, Integer> trc20Tokens = new LinkedHashMap<>();
         BigInteger usdtTotal = BigInteger.ZERO;
         int usdtZero = 0;
@@ -81,6 +84,10 @@ public final class ParseCommand {
             malformed += r.stats().malformedTransferLogs();
             r.stats().transfersByType().forEach((k, v) -> byType.merge(k, v, Integer::sum));
             r.stats().unparsedContractTypes().forEach((k, v) -> unparsed.merge(k, v, Integer::sum));
+            r.stats().nonTransferInternalTx().forEach((k, v) -> nonTransferInternal.merge(k, v, Integer::sum));
+            if (!r.internalTxRecorded()) {
+                blocksWithoutInternalTx++;
+            }
             for (Transfer t : r.transfers()) {
                 samples.computeIfAbsent(t.type(), k -> new ArrayList<>());
                 if (samples.get(t.type()).size() < show) {
@@ -109,8 +116,20 @@ public final class ParseCommand {
         out.printf("USDT: %,d 笔，合计 %s USDT，其中金额为 0 的 %d 笔（地址投毒的典型特征）%n",
                 trc20Tokens.getOrDefault(USDT, 0), human(usdtTotal, 6), usdtZero);
         out.println("TRC20 代币按笔数排前 5: " + top(trc20Tokens, 5));
+        if (blocksWithoutInternalTx > 0) {
+            out.printf("⚠ 其中 %d 个块在数据源没记内部交易的那段历史里（%s）：内部交易为 0 不代表链上没有，"
+                    + "经合约流转的 TRX 会断链%n", blocksWithoutInternalTx, client.historyCoverage().describe());
+        }
         out.println("还没单独解析的交易类型: " + (unparsed.isEmpty() ? "无" : unparsed));
-        out.printf("Transfer 事件里跳过的: NFT（TRC721）%d 条，格式不对 %d 条%s%n", nft, malformed,
+        List<String> movesMoney = unparsed.keySet().stream()
+                .filter(BlockExtractor.UNPARSED_TYPES_THAT_MOVE_VALUE::contains).toList();
+        if (!movesMoney.isEmpty()) {
+            out.println("  ⚠ 其中 " + movesMoney + " 会动钱，但还没解析成转账，这部分资金流向目前缺失");
+        }
+        if (!nonTransferInternal.isEmpty()) {
+            out.println("不是转账的内部操作（质押、代理等，没算成转账）: " + nonTransferInternal);
+        }
+        out.printf("Transfer 事件里跳过的: 4 个 topic 的（一般是 NFT）%d 条，格式不对 %d 条%s%n", nft, malformed,
                 malformed > 0 ? "  ⚠ 格式不对的要人工看一下" : "");
         out.println();
         out.println("样例（拿去 Tronscan 核对：付款人、收款人、金额、币种）:");

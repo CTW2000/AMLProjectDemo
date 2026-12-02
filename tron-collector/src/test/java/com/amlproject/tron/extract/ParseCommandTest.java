@@ -1,5 +1,6 @@
 package com.amlproject.tron.extract;
 
+import com.amlproject.tron.node.HistoryCoverage;
 import com.amlproject.tron.node.TronNodeClient;
 import com.amlproject.tron.node.model.Block;
 import com.amlproject.tron.node.model.Transaction;
@@ -16,6 +17,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ParseCommandTest {
@@ -87,6 +89,39 @@ class ParseCommandTest {
         assertTrue(out.contains("USDT: 3 笔，合计 3,600 USDT"), out);
         assertTrue(out.contains("1.5 TRX"), out);
         assertTrue(out.contains("https://tronscan.org/#/transaction/a98"), out);
+    }
+
+    @Test
+    void warnsWhenSomeBlocksAreBeforeTheSourceRecordedInternalTransactions() {
+        FakeClient zanLike = new FakeClient() {
+            @Override
+            public HistoryCoverage historyCoverage() {
+                return new HistoryCoverage(0, 100);
+            }
+        };
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        assertTrue(new ParseCommand(zanLike, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(null, 3, 1));
+        String out = buf.toString(StandardCharsets.UTF_8);
+        assertTrue(out.contains("⚠ 其中 2 个块在数据源没记内部交易的那段历史里"), out);
+    }
+
+    @Test
+    void stopsWithAClearMessageWhenTheSourceHasNoReceiptsForThatHistory() {
+        FakeClient noOldReceipts = new FakeClient() {
+            @Override
+            public HistoryCoverage historyCoverage() {
+                return new HistoryCoverage(100, 100);
+            }
+
+            @Override
+            public List<TransactionInfo> getTransactionInfos(long n) {
+                return n < 100 ? List.of() : super.getTransactionInfos(n);
+            }
+        };
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        assertFalse(new ParseCommand(noOldReceipts, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(null, 3, 1));
+        String out = buf.toString(StandardCharsets.UTF_8);
+        assertTrue(out.contains("✗ 块 98 解析失败") && out.contains("重试没有用"), out);
     }
 
     @Test

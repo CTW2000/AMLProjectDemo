@@ -110,6 +110,15 @@ public final class AppConfig {
         }
     }
 
+    public long getLong(String key) {
+        String v = getString(key);
+        try {
+            return Long.parseLong(v.replace("_", ""));
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException("配置项 " + key + " 应为整数，实际是: " + v, e);
+        }
+    }
+
     public double getDouble(String key) {
         String v = getString(key);
         try {

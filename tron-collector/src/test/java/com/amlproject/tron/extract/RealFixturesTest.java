@@ -2,6 +2,7 @@ package com.amlproject.tron.extract;
 
 import com.amlproject.tron.capture.CaptureCommand;
 import com.amlproject.tron.node.BlockWithReceipts;
+import com.amlproject.tron.node.HistoryCoverage;
 import com.amlproject.tron.node.HttpJsonParser;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -34,6 +35,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * <p>样例文件在 src/test/resources/fixtures/real，每个块 4 个文件：
  * block-N.json（只留被挑中的交易）、txinfos-N.json（这些交易的回执）、
  * manifest-N.json（挑中的交易和它代表的种类）、tronscan-N.json（Tronscan 的解析结果）。
+ *
+ * <p>为了让对照答案独立于被测代码，「应有的转账」完全从 Tronscan 的字段推出来，不调用 BlockExtractor 的任何规则。
+ * 明确<b>不</b>核对的：
+ * <ul>
+ *   <li>数据源没记内部交易的块里的内部转账（见 source.json，这是数据源缺口，不是解析错误）；</li>
+ *   <li>我们还没解析的交易类型（OtherContract）的操作对象，我们记为空，Tronscan 可能有值；</li>
+ *   <li>NFT（Tronscan tokenType=trc721），我们只计数不入转账表。</li>
+ * </ul>
+ * 部署合约（类型 30）附带 TRX 的规则写进了对照逻辑，但还没有真实样例，只有 BlockExtractorTest 的手写用例。
  */
 class RealFixturesTest {
 
@@ -56,6 +66,18 @@ class RealFixturesTest {
             Map.entry(56, "WithdrawExpireUnfreezeContract"),
             Map.entry(57, "DelegateResourceContract"),
             Map.entry(58, "UnDelegateResourceContract"));
+
+    /**
+     * 内部交易里哪些算转账：按 java-tron Program.java，默认只保存 call、create、suicide；
+     * 质押、代理、投票等（vm.saveFeaturedInternalTx 打开时才出现）的金额不是转账。这里独立写一份，不引用被测代码的常量。
+     */
+    private static final Set<String> TRONSCAN_TRANSFER_NOTES = Set.of("call", "create", "suicide",
+            "withdrawExpireUnfreezeWhileSuiciding");
+
+    /** 我们已经解析出操作对象的交易类型；这些类型的操作对象必须和 Tronscan 的 toAddress 一致（都为空也算一致）。 */
+    private static final Set<String> TYPES_WITH_TARGET_PARSED = Set.of("TransferContract", "TransferAssetContract",
+            "TriggerSmartContract", "CreateSmartContract", "DelegateResourceContract", "UnDelegateResourceContract",
+            "AccountCreateContract", "FreezeBalanceV2Contract", "UnfreezeBalanceV2Contract");
 
     /**
      * 一笔被挑中的交易：我们的解析结果 + Tronscan 的解析结果。
@@ -81,7 +103,9 @@ class RealFixturesTest {
     /** 读出所有样例块，用和线上一样的代码（解析 → 配对回执 → 抽取）处理，再按交易拆开。 */
     static List<Case> cases() throws IOException, URISyntaxException {
         List<Case> cases = new ArrayList<>();
-        long internalFrom = read(dir().resolve("source.json")).path("internal_tx_from_block").asLong();
+        JsonNode source = read(dir().resolve("source.json"));
+        HistoryCoverage coverage = new HistoryCoverage(source.path("receipts_from_block").asLong(),
+                source.path("internal_tx_from_block").asLong());
         List<Path> manifests;
         try (Stream<Path> files = Files.list(dir())) {
             manifests = files.filter(p -> MANIFEST.matcher(p.getFileName().toString()).matches()).sorted().toList();
@@ -92,7 +116,8 @@ class RealFixturesTest {
             long n = Long.parseLong(m.group(1));
             var block = HttpJsonParser.parseBlock(read(dir().resolve("block-" + n + ".json"))).orElseThrow();
             var infos = HttpJsonParser.parseTransactionInfos(read(dir().resolve("txinfos-" + n + ".json")));
-            BlockExtraction ex = new BlockExtractor().extract(BlockWithReceipts.of(block, infos));
+            // 和线上一样，把数据源的历史缺口告诉抽取器，看它给每个块打的「内部交易有没有记录」标记
+            BlockExtraction ex = new BlockExtractor(coverage).extract(BlockWithReceipts.of(block, infos, coverage));
             JsonNode tronscan = read(dir().resolve("tronscan-" + n + ".json"));
             for (JsonNode item : read(manifest)) {
                 String hash = item.path("tx").asText();
@@ -102,7 +127,7 @@ class RealFixturesTest {
                         .findFirst().orElseThrow(() -> new AssertionError("块 " + n + " 里没有交易 " + hash));
                 List<Transfer> transfers = ex.transfers().stream().filter(t -> t.txHash().equals(hash)).toList();
                 assertTrue(tronscan.has(hash), "tronscan-" + n + ".json 里缺少交易 " + hash);
-                cases.add(new Case(n, hash, labels, summary, transfers, tronscan.get(hash), n >= internalFrom));
+                cases.add(new Case(n, hash, labels, summary, transfers, tronscan.get(hash), ex.internalTxRecorded()));
             }
         }
         return cases;
@@ -140,8 +165,12 @@ class RealFixturesTest {
             assertEquals(type, s.contractType(), "交易类型");
         }
         assertEquals(ts.path("ownerAddress").asText(), s.ownerAddress(), "发起人");
-        if (s.targetAddress() != null) {
-            assertEquals(ts.path("toAddress").asText(), s.targetAddress(), "操作对象");
+        String tronscanTarget = ts.path("toAddress").asText("");
+        if (TYPES_WITH_TARGET_PARSED.contains(s.contractType())) {
+            // 我们说「没有操作对象」时，Tronscan 也必须是空的，否则就是漏解析
+            assertEquals(tronscanTarget.isEmpty() ? null : tronscanTarget, s.targetAddress(), "操作对象");
+        } else {
+            assertEquals(null, s.targetAddress(), "没解析的类型不应该有操作对象");
         }
         assertEquals("SUCCESS".equals(ts.path("contractRet").asText()), s.success(),
                 "是否成功（Tronscan contractRet=" + ts.path("contractRet").asText() + "）");
@@ -185,16 +214,11 @@ class RealFixturesTest {
                     cd.path("amount").asText()));
             case 2 -> out.add(line(TransferType.TRC10, cd.path("asset_name").asText(), owner,
                     cd.path("to_address").asText(), cd.path("amount").asText()));
-            case 31 -> {
-                String contract = cd.path("contract_address").asText();
-                if (cd.path("call_value").asLong(0) > 0) {
-                    out.add(line(TransferType.TRX, Transfer.TRX, owner, contract, cd.path("call_value").asText()));
-                }
-                if (cd.path("call_token_value").asLong(0) > 0) {
-                    out.add(line(TransferType.TRC10, cd.path("token_id").asText(), owner, contract,
-                            cd.path("call_token_value").asText()));
-                }
-            }
+            case 31 -> callValue(out, owner, cd.path("contract_address").asText(), cd.path("call_value"),
+                    cd.path("call_token_value"), cd.path("token_id"));
+            // 部署合约：call_value 在 new_contract 里，新合约地址是 Tronscan 的 toAddress
+            case 30 -> callValue(out, owner, ts.path("toAddress").asText(), cd.path("new_contract").path("call_value"),
+                    cd.path("call_token_value"), cd.path("token_id"));
             default -> { }
         }
         for (JsonNode t : ts.path("trc20TransferInfo")) {
@@ -206,7 +230,7 @@ class RealFixturesTest {
         // internal_transactions 是 {"1": [...], "2": [...]} 这样按调用深度分组的
         for (JsonNode group : ts.path("internal_transactions")) {
             for (JsonNode it : group) {
-                if (it.path("rejected").asBoolean()) {
+                if (it.path("rejected").asBoolean() || !TRONSCAN_TRANSFER_NOTES.contains(it.path("note").asText())) {
                     continue;
                 }
                 for (JsonNode v : tokenList(it)) {
@@ -222,6 +246,16 @@ class RealFixturesTest {
         }
         out.sort(null);
         return out;
+    }
+
+    private static void callValue(List<String> out, String owner, String contract, JsonNode trx, JsonNode tokenValue,
+                                  JsonNode tokenId) {
+        if (trx.asLong(0) > 0) {
+            out.add(line(TransferType.TRX, Transfer.TRX, owner, contract, trx.asText()));
+        }
+        if (tokenValue.asLong(0) > 0) {
+            out.add(line(TransferType.TRC10, tokenId.asText(), owner, contract, tokenValue.asText()));
+        }
     }
 
     /** 内部交易的金额列表：新数据在 token_list，老数据只有 value_info_list（一个 JSON 字符串）。 */

@@ -155,9 +155,16 @@ public final class HttpTronNodeClient implements TronNodeClient {
     private final String dataPrefix;
     /** 确认数模式下，目前已知的最高「已最终」块号；-1 表示还没查过。 */
     private final AtomicLong knownFinalBlock = new AtomicLong(-1);
+    private final HistoryCoverage coverage;
 
     public HttpTronNodeClient(Settings settings) {
+        this(settings, HistoryCoverage.FULL);
+    }
+
+    /** @param coverage 这个数据源的历史从哪个块开始完整（配置 node.history.*） */
+    public HttpTronNodeClient(Settings settings, HistoryCoverage coverage) {
         this.settings = settings;
+        this.coverage = coverage;
         boolean bySolidity = settings.finality() == Finality.SOLIDITY;
         this.dataUrl = bySolidity ? settings.solidityNodeUrl() : settings.fullNodeUrl();
         this.dataPrefix = bySolidity ? "/walletsolidity" : "/wallet";
@@ -300,7 +307,12 @@ public final class HttpTronNodeClient implements TronNodeClient {
         }
         JsonNode infosJson = post(dataUrl, dataPrefix + "/gettransactioninfobyblocknum", "{\"num\":" + number + "}");
         return new RawBlock(blockJson, infosJson,
-                BlockWithReceipts.of(block, HttpJsonParser.parseTransactionInfos(infosJson)));
+                BlockWithReceipts.of(block, HttpJsonParser.parseTransactionInfos(infosJson), coverage));
+    }
+
+    @Override
+    public HistoryCoverage historyCoverage() {
+        return coverage;
     }
 
     @Override
@@ -316,7 +328,8 @@ public final class HttpTronNodeClient implements TronNodeClient {
         return "HTTP " + redact(dataUrl)
                 + (dataUrl.equals(settings.fullNodeUrl()) ? "" : "（链头: " + redact(settings.fullNodeUrl()) + "）")
                 + "，" + finality
-                + "，" + keyStatus();
+                + "，" + keyStatus()
+                + (coverage.isFull() ? "" : "，历史：" + coverage.describe());
     }
 
     /** Key 的状态。有的服务商（TronGrid）把 Key 放在请求头，有的（ZAN、Chainstack）放在地址里。 */
