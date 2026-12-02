@@ -1,0 +1,9 @@
+[ {
+  "tx" : "95f93cc0dde1b144962a37583d2f0a1e66f4040d5e06c4834af1aa7ee1c2f2ea",
+  "index_in_block" : 67,
+  "labels" : [ "一笔交易多个 TRC20 转账（如 DEX 兑换）" ]
+}, {
+  "tx" : "1c9fd75e5258886f556000e53f889c0441a69770197ae414d7fd0e468a140e14",
+  "index_in_block" : 526,
+  "labels" : [ "失败交易" ]
+} ]

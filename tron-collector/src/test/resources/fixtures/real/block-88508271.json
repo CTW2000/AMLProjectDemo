@@ -1,0 +1,37 @@
+{
+  "blockID" : "000000000546876fdd28aa1352ebf0c0f2d046b3671293e89161d8827e7a1d07",
+  "block_header" : {
+    "raw_data" : {
+      "timestamp" : 1796199216000,
+      "txTrieRoot" : "75015962ce466d5278882efc9a66ad87999b7202f638d2bbff153341f0ee7763",
+      "parentHash" : "000000000546876e1dd332e551d779ff56d9d6899eda5cc4e6973de9f4f9822d",
+      "number" : 88508271,
+      "witness_address" : "4114f2c09d3de3fe82a71960da65d4935a30b24e1f",
+      "version" : 39
+    },
+    "witness_signature" : "117b96b6da6b3fd26268d61d9ea03ca6fff0a2e38773a19b6aa03dade33519e34e690cf6402c0d1767d063eb1956cddf3d69a206dfbdea38c5518a661663cccf00"
+  },
+  "transactions" : [ {
+    "raw_data" : {
+      "ref_block_bytes" : "876e",
+      "ref_block_hash" : "1dd332e551d779ff",
+      "expiration" : 1796235213000,
+      "contract" : [ {
+        "parameter" : {
+          "value" : {
+            "owner_address" : "417e7d0c2de935f3786ea06e2ddb2edf0f17287e97"
+          },
+          "type_url" : "type.googleapis.com/protocol.WithdrawBalanceContract"
+        },
+        "type" : "WithdrawBalanceContract"
+      } ],
+      "timestamp" : 1796199213000
+    },
+    "signature" : [ "14838972041a34d80eeddad653526df3318543d1f7e52130e32282c33529743546bfa20a5744527d6fd3b95ad8dc361cca9acab30f4c6b197c8d1f68b82b9a3c00" ],
+    "ret" : [ {
+      "contractRet" : "SUCCESS"
+    } ],
+    "raw_data_hex" : "0a02876e22081dd332e551d779ff40c8f1d8bfa3345a53080d124f0a34747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e576974686472617742616c616e6365436f6e747261637412170a15417e7d0c2de935f3786ea06e2ddb2edf0f17287e9770c8cfc3aea334",
+    "txID" : "0a86ac1ec708ed0f53fc9b4cdab557b49e4bada9034659dfc397652310b1b7c8"
+  } ]
+}
