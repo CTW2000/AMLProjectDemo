@@ -15,7 +15,6 @@ tron-collector/     第一层的采集程序（Java 21 + Maven）
   src/main/java/    程序代码
   src/test/java/    单元测试
   config/           本地配置模板（你的 API Key 放这里，不提交）
-docs/               每个阶段的学习笔记（中文）
 ```
 
 ## 当前进度：第一层分 5 个阶段
@@ -42,6 +41,6 @@ java -jar target/tron-collector.jar probe                     # 体检：连节�
 java -jar target/tron-collector.jar parse                     # 解析最新固化块，打印转账统计和样例
 ```
 
-详细步骤和每一步在做什么，见各阶段的学习笔记：
-[阶段 0](docs/stage-0-skeleton-and-probe.md)、[阶段 1](docs/stage-1-parsing.md)。
-每个阶段的独立审查记录在 [docs/reviews/](docs/reviews/)。
+每个阶段做了什么、要懂的概念、怎么验证的、独立审查发现了什么，都整理在一份文档里：
+[AML 平台：阶段 0–1 汇总](https://claude.ai/artifact/RvyFhbWhUyQZzfuzw5vmnJ)（claude.ai 上的私有文档）。
+仓库里不再单独放学习笔记和审查记录，以后的阶段也加到这份文档里。
