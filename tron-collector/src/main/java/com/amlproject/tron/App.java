@@ -59,6 +59,11 @@ public final class App {
         }
         AppConfig config = AppConfig.load();
         out.println("配置: " + config.localFileStatus());
+        if (config.getOptionalString("node.http.api-key") == null
+                && config.getString("node.http.solidity-node-url").contains("trongrid.io")) {
+            out.println("⚠ 没有配置 API Key。TronGrid 对匿名请求严格限流（实测：取回执的请求全部返回 429），");
+            out.println("  体检会很慢且第 3、5 项基本会失败。请先在 config/local.properties 的 node.http.api-key= 后面填上 Key。");
+        }
         try (TronNodeClient client = NodeClientFactory.create(config)) {
             boolean ok = new ProbeCommand(client, out).run(block, scan);
             return ok ? 0 : 1;

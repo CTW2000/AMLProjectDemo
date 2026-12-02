@@ -205,13 +205,14 @@ public final class ProbeCommand {
         int internalCount = 0;
         int internalWithValue = 0;
         int scanned = 0;
-        int attempted = 0;
         for (long n = fromBlock; n > fromBlock - scanBlocks && n >= 0; n--) {
             long num = n;
-            attempted++;
             List<TransactionInfo> list = call(() -> client.getTransactionInfos(num), null);
             if (list == null) {
-                continue;
+                // 一个块在重试用尽后仍失败，多半是持续限流或网络问题，后面的块也会一样失败。
+                // 提前结束，免得每个块都白白重试几分钟。
+                out.println("      已提前结束扫描：后面的块大概率也会同样失败。");
+                break;
             }
             scanned++;
             for (TransactionInfo info : list) {
@@ -223,12 +224,13 @@ public final class ProbeCommand {
                 }
             }
         }
+        int planned = (int) Math.min(scanBlocks, fromBlock + 1);
         out.printf("      成功扫了 %d/%d 个块，内部交易 %d 条，其中带金额的 %d 条%n",
-                scanned, attempted, internalCount, internalWithValue);
-        if (scanned < attempted) {
+                scanned, planned, internalCount, internalWithValue);
+        if (scanned < planned) {
             // 「没检查成」和「检查结果是没有」必须分开说，否则会误导判断
             failures++;
-            out.printf("      ✗ 有 %d 个块的回执没取到，这一项不能下结论。%n", attempted - scanned);
+            out.printf("      ✗ 有 %d 个块的回执没取到，这一项不能下结论。%n", planned - scanned);
         } else if (internalCount == 0) {
             out.println("      ⚠ 一条都没有。最可能的原因：这个服务商的节点没开启 vm.saveInternalTx，拿不到内部交易。");
             out.println("        影响：经智能合约转出的 TRX（如 DEX 兑换后打给用户的 TRX）会断链。等自建节点开启该开关后补上。");

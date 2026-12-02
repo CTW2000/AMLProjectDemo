@@ -32,6 +32,7 @@ class ProbeCommandTest {
         boolean hasHistory = true;
         Set<Long> receiptFailures = new HashSet<>();
         Set<Long> missingBlocks = new HashSet<>();
+        Set<Long> requestedReceipts = new HashSet<>();
         int requests;
 
         Block block(long n) {
@@ -74,6 +75,7 @@ class ProbeCommandTest {
         @Override
         public List<TransactionInfo> getTransactionInfos(long n) {
             requests++;
+            requestedReceipts.add(n);
             if (receiptFailures.contains(n)) {
                 throw new NodeException("模拟：回执请求失败");
             }
@@ -146,6 +148,16 @@ class ProbeCommandTest {
         String out = run(c, false);
         assertTrue(out.contains("不能下结论"), out);
         assertFalse(out.contains("vm.saveInternalTx"), "没查成时不能归因于服务商没开内部交易\n" + out);
+    }
+
+    @Test
+    void stopsScanningAfterFirstFailedBlock() {
+        FakeClient c = new FakeClient();
+        c.receiptFailures.add(HEAD - 1); // 第 2 个块失败，后面 3 个块不应再请求
+        String out = run(c, false);
+        assertTrue(out.contains("提前结束"), out);
+        assertTrue(out.contains("成功扫了 1/5 个块"), out);
+        assertFalse(c.requestedReceipts.contains(HEAD - 2), "失败之后不应再请求后面的块");
     }
 
     @Test
