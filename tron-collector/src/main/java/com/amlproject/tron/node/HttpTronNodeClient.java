@@ -293,7 +293,15 @@ public final class HttpTronNodeClient implements TronNodeClient {
         return "HTTP " + redact(dataUrl)
                 + (dataUrl.equals(settings.fullNodeUrl()) ? "" : "（链头: " + redact(settings.fullNodeUrl()) + "）")
                 + "，" + finality
-                + "，API Key " + (settings.apiKey() == null ? "未配置" : "已配置");
+                + "，" + keyStatus();
+    }
+
+    /** Key 的状态。有的服务商（TronGrid）把 Key 放在请求头，有的（ZAN、Chainstack）放在地址里。 */
+    private String keyStatus() {
+        if (settings.apiKey() != null) {
+            return "API Key 已配置（请求头）";
+        }
+        return redact(dataUrl).endsWith("/***") ? "Key 在地址里（已隐藏）" : "API Key 未配置";
     }
 
     @Override
@@ -385,7 +393,9 @@ public final class HttpTronNodeClient implements TronNodeClient {
 
     private static String hintFor(int code) {
         return switch (code) {
-            case 401, 403 -> "（提示：403 可能是触发限流被临时封禁，也可能是 API Key 无效或没带上，请检查 config/local.properties）";
+            case 401 -> "（提示：401 表示服务商不认这个 Key。Key 在地址里的服务商（如 ZAN），检查地址是否完整、"
+                    + "有没有把前缀粘贴两遍、末尾有没有多余的 /jsonrpc；请检查 config/local.properties）";
+            case 403 -> "（提示：403 可能是触发限流被临时封禁，也可能是 API Key 无效或没带上，请检查 config/local.properties）";
             case 404 -> "（提示：接口路径不存在，检查节点地址是否正确、服务商是否支持这个接口。"
                     + "如果服务商只提供 /wallet/* 接口（如 ZAN），在 config/local.properties 里加一行 "
                     + "node.http.finality=confirmations）";

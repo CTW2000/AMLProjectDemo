@@ -175,17 +175,20 @@ jar 内置 application.properties  →  config/local.properties  →  环境变�
 
 每个块至少要 2 次请求（取块 + 取回执）。TRON 一天约 28,800 个块，到 2026-12-02 已有 88,506,437 个块（体检实测）。
 
-额度是按点数算的，所以要先知道每种接口扣多少点：
+额度是按点数算的。现在用的是 ZAN 免费版，2026-12-02 在 ZAN 控制台实测：**每次请求固定扣 30 点，和返回的数据大小无关**
+（体检发了 16 次请求，控制台显示扣了 480 点）；免费额度每月 1.5 亿点，每秒最多 400 点（约 13 次请求）。
 
-| 接口 | 每天调用次数（只追尾） | 每次扣多少点 |
-|---|---|---|
-| 取回执 gettransactioninfobyblocknum | 28,800（每块 1 次） | **待实测** |
-| 批量取块 getblockbylimitnext | 约 2,880（攒 10 个块取 1 次） | **待实测** |
+| 用途 | 每块要几次请求 | 每块扣多少点 | 一个月要多少点 |
+|---|---|---|---|
+| 实时追尾：取回执 | 1 | 30 | |
+| 实时追尾：批量取块（攒 10 个块取 1 次） | 0.1 | 3 | |
+| 实时追尾：查最新固化块号（约每 10 个块查 1 次） | 0.1 | 3 | |
+| **追尾合计**（一天约 28,800 个块） | | **约 36** | **约 3,100 万** |
+| **回填**（取回执 + 批量取块，不用查块号） | | **约 33** | 剩下约 1.19 亿点 → **约 360 万个块** |
 
-实测方法：带 Key 跑一次体检，记下程序打印的请求次数，再看 TronGrid 控制台里这个 Key 用掉的点数，两者一除就是单价。
-算出来之后：每天 300 万点 −（追尾每天要用的点数）= 每天能用来回填的点数，再除以「每个块要多少点」，就是每天能补多少个块的历史。
-
-不管单价多少，有一点是确定的：TRON 有近 9,000 万个块，用免费额度做全量回填至少要很多个月。所以方案定的是：先追尾 + 回填最近的数据，全量回填等自建节点。阶段 3 会按实测单价设计追尾和回填的节奏。
+也就是说，免费额度每个月除了追尾，还能补大约 360 万个块，相当于 **4 个月左右**的历史。按这个速度，
+补完最近一年的数据大约要 3 个月。全量回填（近 9,000 万个块）仍然要等自建节点。阶段 3 会按这笔账设计追尾和回填的节奏，
+并加一个「每日点数预算」，避免月初就把额度用完。
 
 ## 5. 在你的 Mac 上运行
 
@@ -261,18 +264,29 @@ java -jar target/tron-collector.jar probe     # 体检
 
 ### 5.6 换成 ZAN 免费版
 
-你决定先不花钱，用 ZAN 免费版（文档写的是每 30 天 1.5 亿点，每次调 TRON 接口扣 30 点，每秒最多 400 点）。
+你决定先不花钱，用 ZAN 免费版。
 
-1. 在 https://zan.top 注册，进入 Dashboard → Node Service，在自动建好的 "First Project" 的 Chain RPC 页面左上角复制 API Key
-2. ZAN 的 Key 写在地址里。`config/local.properties` 改成下面这样（第一行清空，免得把 TronGrid 的 Key 发给 ZAN）：
+1. 在 https://zan.top 注册，进入 Dashboard → Node Service → Chain RPC，打开自动建好的 "First Project"，
+   在链列表里选 Tron、Mainnet，点 Endpoints URL 旁边的 Copy
+2. 复制下来的地址末尾是 `/jsonrpc`，那是「以太坊风格接口」的入口，**要删掉**。`config/local.properties` 改成：
 
    ```properties
    node.http.api-key=
    node.http.full-node-url=https://api.zan.top/node/v1/tron/mainnet/你的Key
    node.http.solidity-node-url=https://api.zan.top/node/v1/tron/mainnet/你的Key
    ```
-3. 跑体检。如果第 1 项报 404（ZAN 文档里只列了 `/wallet/…` 接口），再加一行 `node.http.finality=confirmations`
-   （或者临时用环境变量：`TRON_FINALITY=confirmations java -jar target/tron-collector.jar probe`），见 3.3 节
+   第一行清空，免得把 TronGrid 的 Key 也发给 ZAN。粘贴时注意别把前缀粘两遍（我们第一次就是这样，返回 401「apiKey does not exist」）。
+3. 跑体检
+
+**2026-12-02 实测结果：6 项全部通过。**
+
+| 检查项 | 结果 |
+|---|---|
+| `/walletsolidity/*` 接口 | ✓ 能用（ZAN 文档里没列，但实际支持），所以不需要切到「按确认数」模式 |
+| 按块取回执 | ✓ 一个 508 笔交易的块，508 条回执一一对应，0.6 秒 |
+| 内部交易 | ✓ 10 个块里有 203 条，说明 ZAN 的节点开了 `vm.saveInternalTx` |
+| 完整历史 | ✓ 2018 年的块 1,000,000 能取到 |
+| 计费 | 每次请求固定 30 点，见第 4 节 |
 
 ## 6. 单元测试测了什么
 

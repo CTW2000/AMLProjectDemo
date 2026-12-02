@@ -133,6 +133,30 @@ class HttpTronNodeClientTest {
     }
 
     @Test
+    void describeSaysWhenTheKeyIsInTheUrl() {
+        String url = baseUrl + "/node/v1/tron/mainnet/secret-in-path";
+        try (var c = new HttpTronNodeClient(new HttpTronNodeClient.Settings(url, url, null, "TRON-PRO-API-KEY",
+                Duration.ofSeconds(1), Duration.ofSeconds(1), 1, 1, Duration.ZERO))) {
+            assertFalse(c.describe().contains("secret-in-path"), c.describe());
+            assertTrue(c.describe().contains("Key 在地址里"), c.describe());
+        }
+        try (var c = client(null, 1)) {
+            assertTrue(c.describe().contains("API Key 未配置"), c.describe());
+        }
+    }
+
+    @Test
+    void unauthorizedHintMentionsKeyInUrl() {
+        reply("/walletsolidity/getnowblock", Reply.error(401, "{\"error\":\"apiKey does not exist\"}"));
+        try (var c = client(null, 3)) {
+            NodeException e = assertThrows(NodeException.class, c::latestSolidifiedBlockNumber);
+            assertTrue(e.getMessage().contains("粘贴两遍"), e.getMessage());
+            assertFalse(e.getMessage().contains("403"), "401 的提示不应再说 403：" + e.getMessage());
+        }
+        assertEquals(1, seen.size(), "401 不应重试");
+    }
+
+    @Test
     void retriesAfterRateLimitThenSucceeds() {
         reply("/wallet/getnowblock",
                 Reply.error(429, "{\"Error\":\"too many requests\"}"),
