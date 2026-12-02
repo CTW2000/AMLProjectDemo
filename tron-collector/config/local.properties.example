@@ -3,9 +3,17 @@
 #   cp config/local.properties.example config/local.properties
 # local.properties 已在 .gitignore 里，不会被提交到 GitHub。
 
-# 你在 trongrid.io 控制台创建的 API Key
+# ---- 用 TronGrid 时：Key 放在请求头里 ----
+# 注意（2026-12-02 实测）：TronGrid 免费 Key 调不了「按块取回执」接口，体检第 3、5 项会失败。
 node.http.api-key=
 
-# 以后切换到自建节点时，只需要改下面两行（去掉开头的 # 并填上节点 IP）：
+# ---- 用 Chainstack 等「Key 在地址里」的服务商时 ----
+# 把控制台给你的 HTTPS 地址（以控制台显示为准，形如 https://tron-mainnet.core.chainstack.com/<一串密钥>）
+# 填到下面两行，去掉行首的 #；同时把上面的 node.http.api-key= 留空。
+# 程序打印地址时会把路径部分隐藏成 /***，密钥不会进日志。
+# node.http.full-node-url=https://tron-mainnet.core.chainstack.com/<你的密钥>
+# node.http.solidity-node-url=https://tron-mainnet.core.chainstack.com/<你的密钥>
+
+# ---- 以后切换到自建节点时 ----
 # node.http.full-node-url=http://10.0.0.10:8090
 # node.http.solidity-node-url=http://10.0.0.10:8091

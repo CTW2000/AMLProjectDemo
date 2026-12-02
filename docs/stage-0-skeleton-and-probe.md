@@ -234,6 +234,21 @@ java -jar target/tron-collector.jar probe     # 体检
   `-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=<端口>`，例如：
   `java -Djava.net.useSystemProxies=true -jar target/tron-collector.jar probe`
 
+### 5.5 实测记录：TronGrid 免费 Key 的限制（2026-12-02）
+
+在你的 Mac 上带 Key 实测，逐个接口单独请求、每次间隔 35 秒：
+
+| 接口 | 结果 |
+|---|---|
+| getnowblock、getblockbynum | ✓ 正常（一个 480 笔交易的块约 0.5 MB） |
+| getblockbylimitnext，一次 10 个块 | ✓ 正常（5.4 MB，4.8 秒） |
+| gettransactioninfobyid（按单笔交易取回执） | ✓ 正常 |
+| /v1/blocks/{块号}/events（TronGrid 自有的事件接口） | ✓ 正常，一次拿到整块 96 条事件 |
+| **gettransactioninfobyblocknum（按块取全部回执）** | ✗ **一律 429**，连 2018 年的小块也一样；报错「超过频率上限 500，暂停 30 秒」，暂停期间这个 Key 的所有请求都被拒 |
+
+结论：TronGrid 免费 Key 拿不到「按块的回执」，而 USDT 转账只在回执的事件日志里。所以第三方服务商要换成按次计费、支持这个接口的（见 `config/local.properties.example` 里的 Chainstack 示例），
+或者为 TronGrid 单独写一套「批量取块 + 事件接口」的取数方式。这正是先做体检的意义：在写解析代码之前就发现了这条路走不通。
+
 ## 6. 单元测试测了什么
 
 `mvn test` 跑的测试都不联网，几秒钟跑完：
