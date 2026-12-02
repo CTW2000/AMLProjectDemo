@@ -90,6 +90,16 @@ TRON 大约每 3 秒出一个块。刚出的块还可能在短暂分叉时被撤
 方案里定的原则是「主表只收固化块，换来完全不用处理链重组」。代码里取块、取回执**全部走
 `/walletsolidity/`**，从取数这一步就保证了这一点。`/wallet/getnowblock` 只在体检里用来显示「固化落后多少」。
 
+**有的服务商只提供 `/wallet/…`（比如 ZAN）怎么办？** 配置里有一个开关 `node.http.finality`：
+
+| 取值 | 取数据走哪组接口 | 怎么保证只拿到「定下来」的块 |
+|---|---|---|
+| `solidity`（默认） | `/walletsolidity/…` | 节点自己只返回已固化的块 |
+| `confirmations` | `/wallet/…` | 程序自己算：只认比链头落后至少 `node.http.confirmations`（默认 20）个块的块，更新的块一律当作「还没到」 |
+
+两种模式对上层代码表现完全一样：太新的块取不到（`getBlock` 返回空、取回执抛「数据还没到」），过一会儿再取就有了。
+确认数不允许设得小于 19，因为 TRON 一个块要被后面约 19 个块确认才会固化。
+
 ### 3.4 交易本体 vs 回执
 
 | | 交易本体（Transaction） | 回执（TransactionInfo） |
@@ -248,6 +258,21 @@ java -jar target/tron-collector.jar probe     # 体检
 
 结论：TronGrid 免费 Key 拿不到「按块的回执」，而 USDT 转账只在回执的事件日志里。所以第三方服务商要换成按次计费、支持这个接口的（见 `config/local.properties.example` 里的 Chainstack 示例），
 或者为 TronGrid 单独写一套「批量取块 + 事件接口」的取数方式。这正是先做体检的意义：在写解析代码之前就发现了这条路走不通。
+
+### 5.6 换成 ZAN 免费版
+
+你决定先不花钱，用 ZAN 免费版（文档写的是每 30 天 1.5 亿点，每次调 TRON 接口扣 30 点，每秒最多 400 点）。
+
+1. 在 https://zan.top 注册，进入 Dashboard → Node Service，在自动建好的 "First Project" 的 Chain RPC 页面左上角复制 API Key
+2. ZAN 的 Key 写在地址里。`config/local.properties` 改成下面这样（第一行清空，免得把 TronGrid 的 Key 发给 ZAN）：
+
+   ```properties
+   node.http.api-key=
+   node.http.full-node-url=https://api.zan.top/node/v1/tron/mainnet/你的Key
+   node.http.solidity-node-url=https://api.zan.top/node/v1/tron/mainnet/你的Key
+   ```
+3. 跑体检。如果第 1 项报 404（ZAN 文档里只列了 `/wallet/…` 接口），再加一行 `node.http.finality=confirmations`
+   （或者临时用环境变量：`TRON_FINALITY=confirmations java -jar target/tron-collector.jar probe`），见 3.3 节
 
 ## 6. 单元测试测了什么
 

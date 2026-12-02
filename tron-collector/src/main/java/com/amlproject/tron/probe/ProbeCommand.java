@@ -82,6 +82,7 @@ public final class ProbeCommand {
             long lag = head - solidified;
             out.printf("      最新块（未固化）: %,d，固化块落后 %d 个块（约 %d 秒）%n", head, lag, lag * 3);
             out.println("      说明：TRON 约 3 秒出一个块，固化通常落后约 19 个块（1 分钟左右）。我们只入库固化块。");
+            out.println("      （用「按确认数」模式时，这个差值就是配置的确认数，表示程序只认这么老的块。）");
         } else {
             failures++;
         }

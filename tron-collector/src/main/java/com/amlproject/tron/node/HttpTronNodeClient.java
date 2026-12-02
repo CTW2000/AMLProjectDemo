@@ -35,6 +35,10 @@ import java.util.concurrent.atomic.AtomicLong;
  * </ul>
  * /walletsolidity/ 开头的接口只返回固化数据，这是「只入库固化块」原则在取数这一步的保证。
  *
+ * <p>有的服务商（如 ZAN）只提供 /wallet/* 接口。这时用 {@link Finality#CONFIRMATIONS} 模式：
+ * 同名接口改走 /wallet/，并且只认比链头落后至少 N 个块（默认 20）的块，更新的块一律当作「还没到」。
+ * 这样上层代码看到的行为和固化模式一样。
+ *
  * <p>可靠性处理：
  * <ul>
  *   <li>限速：不超过配置的每秒请求数</li>
@@ -49,6 +53,28 @@ public final class HttpTronNodeClient implements TronNodeClient {
     private static final Duration BASE_BACKOFF = Duration.ofSeconds(1);
     private static final Duration MAX_BACKOFF = Duration.ofSeconds(30);
 
+    /** TRON 一个块要再被后面约 19 个块确认才固化，确认数模式不允许设得比这更少。 */
+    public static final int MIN_CONFIRMATIONS = 19;
+
+    /** 怎么判断一个块已经「定下来、不会再变」。 */
+    public enum Finality {
+        /** 用 /walletsolidity/*：由节点保证只返回已固化的块。自建节点、TronGrid、Chainstack 都支持。 */
+        SOLIDITY,
+        /** 用 /wallet/*，只认比链头落后至少 confirmations 个块的块。给只提供 /wallet/* 的服务商（如 ZAN）用。 */
+        CONFIRMATIONS;
+
+        /** 解析配置值 solidity / confirmations。 */
+        public static Finality parse(String value) {
+            String v = value == null ? "" : value.trim().toLowerCase(java.util.Locale.ROOT);
+            return switch (v) {
+                case "solidity" -> SOLIDITY;
+                case "confirmations" -> CONFIRMATIONS;
+                default -> throw new IllegalArgumentException(
+                        "node.http.finality 只能是 solidity 或 confirmations，实际是: " + value);
+            };
+        }
+    }
+
     /** HTTP 客户端的设置项。 */
     public record Settings(
             String fullNodeUrl,
@@ -59,7 +85,9 @@ public final class HttpTronNodeClient implements TronNodeClient {
             Duration requestTimeout,
             int maxAttempts,
             double maxRequestsPerSecond,
-            Duration rateLimitCooldown) {
+            Duration rateLimitCooldown,
+            Finality finality,
+            int confirmations) {
 
         public Settings {
             fullNodeUrl = normalizeUrl(fullNodeUrl, "full-node-url");
@@ -70,6 +98,21 @@ public final class HttpTronNodeClient implements TronNodeClient {
             if (rateLimitCooldown == null || rateLimitCooldown.isNegative()) {
                 throw new IllegalArgumentException("rate-limit-cooldown 不能为负数");
             }
+            if (finality == null) {
+                throw new IllegalArgumentException("缺少 finality 配置");
+            }
+            if (confirmations < MIN_CONFIRMATIONS) {
+                throw new IllegalArgumentException("confirmations 不能少于 " + MIN_CONFIRMATIONS
+                        + "（TRON 固化需要的确认数），实际是 " + confirmations);
+            }
+        }
+
+        /** 固化模式（默认）。 */
+        public Settings(String fullNodeUrl, String solidityNodeUrl, String apiKey, String apiKeyHeader,
+                        Duration connectTimeout, Duration requestTimeout, int maxAttempts,
+                        double maxRequestsPerSecond, Duration rateLimitCooldown) {
+            this(fullNodeUrl, solidityNodeUrl, apiKey, apiKeyHeader, connectTimeout, requestTimeout, maxAttempts,
+                    maxRequestsPerSecond, rateLimitCooldown, Finality.SOLIDITY, 20);
         }
 
         private static String normalizeUrl(String v, String name) {
@@ -97,7 +140,8 @@ public final class HttpTronNodeClient implements TronNodeClient {
         @Override
         public String toString() {
             return "Settings[fullNodeUrl=" + redact(fullNodeUrl) + ", solidityNodeUrl=" + redact(solidityNodeUrl)
-                    + ", apiKey=" + (apiKey == null ? "未配置" : "已配置") + "]";
+                    + ", apiKey=" + (apiKey == null ? "未配置" : "已配置") + ", finality=" + finality
+                    + (finality == Finality.CONFIRMATIONS ? "(" + confirmations + ")" : "") + "]";
         }
     }
 
@@ -106,9 +150,17 @@ public final class HttpTronNodeClient implements TronNodeClient {
     private final ObjectMapper mapper = new ObjectMapper();
     private final RateLimiter rateLimiter;
     private final AtomicLong requestCount = new AtomicLong();
+    /** 取块和回执用的地址和接口前缀：固化模式是 solidity 地址 + /walletsolidity，确认数模式是全节点地址 + /wallet。 */
+    private final String dataUrl;
+    private final String dataPrefix;
+    /** 确认数模式下，目前已知的最高「已最终」块号；-1 表示还没查过。 */
+    private final AtomicLong knownFinalBlock = new AtomicLong(-1);
 
     public HttpTronNodeClient(Settings settings) {
         this.settings = settings;
+        boolean bySolidity = settings.finality() == Finality.SOLIDITY;
+        this.dataUrl = bySolidity ? settings.solidityNodeUrl() : settings.fullNodeUrl();
+        this.dataPrefix = bySolidity ? "/walletsolidity" : "/wallet";
         this.rateLimiter = new RateLimiter(settings.maxRequestsPerSecond());
         this.http = HttpClient.newBuilder()
                 .connectTimeout(settings.connectTimeout())
@@ -120,10 +172,31 @@ public final class HttpTronNodeClient implements TronNodeClient {
 
     @Override
     public long latestSolidifiedBlockNumber() {
+        if (settings.finality() == Finality.CONFIRMATIONS) {
+            long finalBlock = Math.max(0, latestBlockNumber() - settings.confirmations());
+            // 服务商背后是多台节点，链头高度会略有差异；已经确认过的高度不会因为碰到一台落后的节点而倒退
+            return knownFinalBlock.accumulateAndGet(finalBlock, Math::max);
+        }
         JsonNode node = post(settings.solidityNodeUrl(), "/walletsolidity/getnowblock", "{}");
         return HttpJsonParser.parseBlock(node)
                 .orElseThrow(() -> new NodeException("getnowblock 没有返回区块: " + snippet(node.toString())))
                 .number();
+    }
+
+    /**
+     * 确认数模式下，块 n 是否已经足够「老」、可以当作最终数据。固化模式下总是 true（由 /walletsolidity 接口保证）。
+     * 先用缓存的高度判断，不够再去问一次链头，避免每取一个块都多发一次请求。
+     */
+    private boolean isFinal(long n) {
+        if (settings.finality() == Finality.SOLIDITY) {
+            return true;
+        }
+        return n <= knownFinalBlock.get() || n <= latestSolidifiedBlockNumber();
+    }
+
+    private String notFinalMessage(long n) {
+        return "块 " + n + " 还没有达到 " + settings.confirmations() + " 个确认（目前已最终的块到 "
+                + knownFinalBlock.get() + "），稍后再取";
     }
 
     @Override
@@ -137,7 +210,11 @@ public final class HttpTronNodeClient implements TronNodeClient {
     @Override
     public Optional<Block> getBlock(long number) {
         requireNonNegative(number);
-        JsonNode node = post(settings.solidityNodeUrl(), "/walletsolidity/getblockbynum",
+        if (!isFinal(number)) {
+            // 和 /walletsolidity 对未固化块的表现一致：当作「节点上还没有」
+            return Optional.empty();
+        }
+        JsonNode node = post(dataUrl, dataPrefix + "/getblockbynum",
                 "{\"num\":" + number + "}");
         Optional<Block> block = HttpJsonParser.parseBlock(node);
         block.ifPresent(b -> {
@@ -155,7 +232,10 @@ public final class HttpTronNodeClient implements TronNodeClient {
             throw new IllegalArgumentException("块区间必须满足 0 < end - start <= " + MAX_BLOCK_RANGE
                     + "，实际是 [" + startInclusive + ", " + endExclusive + ")");
         }
-        JsonNode node = post(settings.solidityNodeUrl(), "/walletsolidity/getblockbylimitnext",
+        if (!isFinal(endExclusive - 1)) {
+            throw new IncompleteDataException(notFinalMessage(endExclusive - 1));
+        }
+        JsonNode node = post(dataUrl, dataPrefix + "/getblockbylimitnext",
                 "{\"startNum\":" + startInclusive + ",\"endNum\":" + endExclusive + "}");
         List<Block> blocks = HttpJsonParser.parseBlockList(node).stream()
                 .sorted(Comparator.comparingLong(Block::number))
@@ -185,7 +265,10 @@ public final class HttpTronNodeClient implements TronNodeClient {
     @Override
     public List<TransactionInfo> getTransactionInfos(long blockNumber) {
         requireNonNegative(blockNumber);
-        JsonNode node = post(settings.solidityNodeUrl(), "/walletsolidity/gettransactioninfobyblocknum",
+        if (!isFinal(blockNumber)) {
+            throw new IncompleteDataException(notFinalMessage(blockNumber));
+        }
+        JsonNode node = post(dataUrl, dataPrefix + "/gettransactioninfobyblocknum",
                 "{\"num\":" + blockNumber + "}");
         List<TransactionInfo> infos = HttpJsonParser.parseTransactionInfos(node);
         for (TransactionInfo info : infos) {
@@ -204,9 +287,12 @@ public final class HttpTronNodeClient implements TronNodeClient {
 
     @Override
     public String describe() {
-        return "HTTP " + redact(settings.solidityNodeUrl())
-                + (settings.fullNodeUrl().equals(settings.solidityNodeUrl())
-                        ? "" : "（链头: " + redact(settings.fullNodeUrl()) + "）")
+        String finality = settings.finality() == Finality.SOLIDITY
+                ? "最终性：节点固化（/walletsolidity 接口）"
+                : "最终性：落后链头 " + settings.confirmations() + " 个块（/wallet 接口）";
+        return "HTTP " + redact(dataUrl)
+                + (dataUrl.equals(settings.fullNodeUrl()) ? "" : "（链头: " + redact(settings.fullNodeUrl()) + "）")
+                + "，" + finality
                 + "，API Key " + (settings.apiKey() == null ? "未配置" : "已配置");
     }
 
@@ -300,7 +386,9 @@ public final class HttpTronNodeClient implements TronNodeClient {
     private static String hintFor(int code) {
         return switch (code) {
             case 401, 403 -> "（提示：403 可能是触发限流被临时封禁，也可能是 API Key 无效或没带上，请检查 config/local.properties）";
-            case 404 -> "（提示：接口路径不存在，检查节点地址是否正确、服务商是否支持这个接口）";
+            case 404 -> "（提示：接口路径不存在，检查节点地址是否正确、服务商是否支持这个接口。"
+                    + "如果服务商只提供 /wallet/* 接口（如 ZAN），在 config/local.properties 里加一行 "
+                    + "node.http.finality=confirmations）";
             default -> "";
         };
     }

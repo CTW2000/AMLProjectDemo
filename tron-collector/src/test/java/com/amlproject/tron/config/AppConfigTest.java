@@ -59,4 +59,13 @@ class AppConfigTest {
         IllegalStateException e = assertThrows(IllegalStateException.class, () -> c.getInt("node.http.max-attempts"));
         assertTrue(e.getMessage().contains("node.http.max-attempts"));
     }
+
+    @Test
+    void finalityDefaultsToSolidityAndCanBeSwitchedByEnvironment() {
+        assertEquals("solidity", AppConfig.load(dir.resolve("missing.properties"), Map.of())
+                .getString("node.http.finality"));
+        AppConfig c = AppConfig.load(dir.resolve("missing.properties"), Map.of("TRON_FINALITY", "confirmations"));
+        assertEquals("confirmations", c.getString("node.http.finality"));
+        assertEquals(20, c.getInt("node.http.confirmations"));
+    }
 }

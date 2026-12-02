@@ -31,7 +31,8 @@ public final class AppConfig {
             "TRON_API_KEY", "node.http.api-key",
             "TRON_FULL_NODE_URL", "node.http.full-node-url",
             "TRON_SOLIDITY_NODE_URL", "node.http.solidity-node-url",
-            "TRON_NODE_TYPE", "node.type");
+            "TRON_NODE_TYPE", "node.type",
+            "TRON_FINALITY", "node.http.finality");
 
     private final Properties props;
     private final String localFileStatus;

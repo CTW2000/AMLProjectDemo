@@ -350,4 +350,78 @@ class HttpTronNodeClientTest {
             assertFalse(HttpTronNodeClient.isRetryable(code), "不应重试 " + code);
         }
     }
+
+    // ---- 确认数模式（给只提供 /wallet/* 的服务商，如 ZAN）----
+
+    private HttpTronNodeClient confirmationsClient() {
+        return new HttpTronNodeClient(new HttpTronNodeClient.Settings(
+                baseUrl, baseUrl + "/unused", null, "TRON-PRO-API-KEY",
+                Duration.ofSeconds(2), Duration.ofSeconds(5), 1, 1000, Duration.ofMillis(200),
+                HttpTronNodeClient.Finality.CONFIRMATIONS, 20));
+    }
+
+    private static String nowBlock(long n) {
+        return "{\"blockID\":\"x\",\"block_header\":{\"raw_data\":{\"number\":" + n + "}}}";
+    }
+
+    @Test
+    void confirmationsModeUsesWalletEndpointsAndConfirmationDepth() throws IOException {
+        reply("/wallet/getnowblock", Reply.ok(nowBlock(78125019)));
+        reply("/wallet/getblockbynum", Reply.ok(fixture("block-two-txs.json")));
+        try (var c = confirmationsClient()) {
+            assertEquals(78124999L, c.latestSolidifiedBlockNumber(), "链头 78125019 − 20 个确认");
+            assertEquals(78124999L, c.getBlock(78124999).orElseThrow().number());
+            assertTrue(c.describe().contains("落后链头 20 个块"), c.describe());
+        }
+        assertEquals(List.of("/wallet/getnowblock", "/wallet/getblockbynum"),
+                seen.stream().map(Seen::path).toList(), "不应访问 /walletsolidity，也不应多问链头");
+    }
+
+    @Test
+    void confirmationsModeTreatsRecentBlocksAsNotYetAvailable() {
+        reply("/wallet/getnowblock", Reply.ok(nowBlock(1000)), Reply.ok(nowBlock(1000)), Reply.ok(nowBlock(1000)));
+        try (var c = confirmationsClient()) {
+            assertTrue(c.getBlock(990).isEmpty(), "确认数不够的块当作「还没有」，和 /walletsolidity 一致");
+            assertThrows(IncompleteDataException.class, () -> c.getTransactionInfos(981));
+            assertThrows(IncompleteDataException.class, () -> c.getBlocks(975, 985));
+        }
+        assertTrue(seen.stream().allMatch(s -> s.path().equals("/wallet/getnowblock")),
+                "只问了链头，没有去取确认数不够的块");
+    }
+
+    @Test
+    void confirmationsModeDoesNotGoBackwardsOnALaggingBackend() {
+        reply("/wallet/getnowblock", Reply.ok(nowBlock(1000)), Reply.ok(nowBlock(995)));
+        reply("/wallet/gettransactioninfobyblocknum", Reply.ok("[]"));
+        try (var c = confirmationsClient()) {
+            assertEquals(980L, c.latestSolidifiedBlockNumber());
+            assertEquals(980L, c.latestSolidifiedBlockNumber(), "碰到落后的后端节点，已确认的高度不倒退");
+            assertTrue(c.getTransactionInfos(980).isEmpty());
+        }
+        assertEquals(3, seen.size(), "块 980 已知是最终的，取回执前不用再问链头");
+    }
+
+    @Test
+    void rejectsTooFewConfirmations() {
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> new HttpTronNodeClient.Settings(
+                baseUrl, baseUrl, null, "TRON-PRO-API-KEY", Duration.ofSeconds(1), Duration.ofSeconds(1), 1, 1,
+                Duration.ZERO, HttpTronNodeClient.Finality.CONFIRMATIONS, 5));
+        assertTrue(e.getMessage().contains("19"), e.getMessage());
+    }
+
+    @Test
+    void parsesFinalityConfigValues() {
+        assertEquals(HttpTronNodeClient.Finality.CONFIRMATIONS, HttpTronNodeClient.Finality.parse(" Confirmations "));
+        assertEquals(HttpTronNodeClient.Finality.SOLIDITY, HttpTronNodeClient.Finality.parse("solidity"));
+        assertThrows(IllegalArgumentException.class, () -> HttpTronNodeClient.Finality.parse("wallet"));
+    }
+
+    @Test
+    void notFoundHintPointsToConfirmationsMode() {
+        try (var c = client(null, 3)) {
+            NodeException e = assertThrows(NodeException.class, c::latestSolidifiedBlockNumber);
+            assertTrue(e.getMessage().contains("node.http.finality=confirmations"), e.getMessage());
+        }
+        assertEquals(1, seen.size(), "404 不应重试");
+    }
 }
