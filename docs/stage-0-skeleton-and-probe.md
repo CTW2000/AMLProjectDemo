@@ -1,0 +1,224 @@
+# 阶段 0：工程骨架与节点连通
+
+> 这一阶段的目标：搭好 Java 工程，定义「取块接口」，接上 TronGrid，并用一个 `probe`（体检）命令证明
+> 「能连上、接口都能用、数据长得和预期一样」。**不解析转账、不写数据库**，那是阶段 1 和 2 的事。
+
+## 1. 先看结论：这一阶段交付了什么
+
+- 一个能编译、能打包成单个 jar 的 Maven 工程 `tron-collector/`
+- 取块接口 `TronNodeClient`，以及它的 HTTP 实现 `HttpTronNodeClient`（TronGrid 和自建节点通用）
+- 地址工具 `TronAddress`：`41…` 十六进制、`T…` Base58、事件日志里的写法三者互转
+- `probe` 命令：5 项检查，最后告诉你「全部通过」还是哪项没过
+- 37 个单元测试（不联网），覆盖地址转换、配置覆盖、JSON 解析、重试与报错
+
+## 2. 代码结构
+
+```
+tron-collector/
+├── pom.xml                         Maven 项目描述：Java 版本、依赖、打包方式
+├── config/local.properties.example 本地配置模板（复制成 local.properties 再填 Key）
+└── src/main/java/com/amlproject/tron/
+    ├── App.java                    命令行入口，解析参数，分发到具体命令
+    ├── config/AppConfig.java       读配置：默认值 → 本地文件 → 环境变量，后者覆盖前者
+    ├── node/
+    │   ├── TronNodeClient.java     ★ 取块接口：上层只认识它
+    │   ├── HttpTronNodeClient.java   它的 HTTP 实现：限速、超时、重试都在这里
+    │   ├── HttpJsonParser.java       把节点返回的 JSON 转成下面的数据模型
+    │   ├── NodeClientFactory.java    按配置 node.type 决定用哪个实现
+    │   ├── RateLimiter.java          限速器：每秒不超过 N 个请求
+    │   └── model/                    数据模型：Block、Transaction、TransactionInfo
+    ├── address/TronAddress.java    地址格式转换 + Base58Check 校验
+    └── probe/ProbeCommand.java     体检命令
+```
+
+## 3. 必须懂的几个概念
+
+### 3.1 Maven 是什么
+
+Java 项目的「构建管家」。`pom.xml` 里写清楚用哪个 Java 版本、依赖哪些第三方库（版本号写死），
+Maven 负责下载依赖、编译、跑测试、打包。常用的三条命令：
+
+| 命令 | 做什么 |
+|---|---|
+| `mvn test` | 编译并运行 `src/test` 下的全部单元测试 |
+| `mvn package` | 在 test 基础上再打包，生成 `target/tron-collector.jar` |
+| `mvn -q package` | 同上，但少打印日志 |
+
+依赖第一次会下载到你电脑的 `~/.m2/repository`，之后复用。`target/` 是编译产物，可以随时删掉重来，
+所以它在 `.gitignore` 里不提交。
+
+我们用的依赖只有 4 个：Jackson（解析 JSON）、SLF4J + Logback（打印日志）、JUnit 5（单元测试）。
+发 HTTP 请求用的是 JDK 自带的 `HttpClient`，不需要额外的库。依赖越少，出问题的地方越少。
+
+### 3.2 接口和实现：为什么切换节点只改配置
+
+`TronNodeClient` 是一个 Java 接口，只规定了「能做什么」：
+
+```java
+long latestSolidifiedBlockNumber();                 // 最新固化块是几号
+Optional<Block> getBlock(long number);              // 给我第 N 个块
+List<Block> getBlocks(long start, long end);        // 一次给我一段块（最多 100 个）
+List<TransactionInfo> getTransactionInfos(long n);  // 给我第 N 个块里所有交易的回执
+```
+
+`HttpTronNodeClient` 是「怎么做」：用 HTTP 调用 java-tron 的官方接口。TronGrid 和自建的 java-tron
+节点提供的是**同一套** HTTP 接口，所以切换时：
+
+```properties
+# config/local.properties
+node.http.full-node-url=http://<自建节点IP>:8090
+node.http.solidity-node-url=http://<自建节点IP>:8091
+```
+
+改两行就行，代码一行不动。以后如果要换成更快的 gRPC，就新写一个 `GrpcTronNodeClient implements TronNodeClient`，
+在 `NodeClientFactory` 里加一个分支，配置里写 `node.type=grpc`。解析、入库等上层代码只认接口，同样不用动。
+
+> 为什么有两个地址？自建 java-tron 节点把 `/wallet/*` 接口放在 8090 端口、`/walletsolidity/*` 放在 8091 端口；
+> TronGrid 把两者放在同一个域名下，所以默认配置里两个地址一样。
+
+### 3.3 固化块，以及 /wallet 和 /walletsolidity 的区别
+
+TRON 大约每 3 秒出一个块。刚出的块还可能在短暂分叉时被撤销（链重组）；被足够多的超级代表确认后，
+块就「固化」了，不会再变，通常落后链头约 19 个块（1 分钟左右）。
+
+- `/wallet/…` 接口：返回最新数据，包括还没固化的块
+- `/walletsolidity/…` 接口：只返回固化数据
+
+方案里定的原则是「主表只收固化块，换来完全不用处理链重组」。代码里取块、取回执**全部走
+`/walletsolidity/`**，从取数这一步就保证了这一点。`/wallet/getnowblock` 只在体检里用来显示「固化落后多少」。
+
+### 3.4 交易本体 vs 回执
+
+| | 交易本体（Transaction） | 回执（TransactionInfo） |
+|---|---|---|
+| 从哪个接口来 | getblockbynum / getblockbylimitnext | gettransactioninfobyblocknum |
+| 里面有什么 | 谁发起、什么操作类型、参数（TRX 转账的收款人和金额在这里） | 执行结果、手续费、**事件日志**、**内部交易** |
+| AML 关心什么 | TRX 转账、TRC10 转账、激活、资源代理 | USDT 等 TRC20 转账（只在日志里）、合约转出的 TRX（内部交易） |
+
+**USDT 转账的收款人和金额必须从回执的日志里读。**只看交易本体会漏掉：批量转账合约、归集合约、DEX 兑换
+在一笔交易里会产生多条 Transfer 事件，交易参数只能看到最外层那一次调用。
+
+所以每个块我们都要取**两次**：一次取块（交易本体），一次取回执。
+
+### 3.5 地址的三种写法
+
+| 写法 | 例子（USDT 合约） | 在哪里出现 |
+|---|---|---|
+| Base58 | `TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t` | 钱包、Tronscan、厂商报告 |
+| 十六进制 | `41a614f803b6fd780986a42c78ec9c7f77e6ded13c` | 节点接口默认返回 |
+| 日志里 | `a614f8…d13c`（去掉 41）或 topic 里左补 0 到 64 位 | 回执的事件日志 |
+
+Base58Check = Base58(地址 21 字节 + 4 字节校验码)，校验码是地址两次 SHA-256 后的前 4 字节。抄错一个字符，
+校验就过不了。单元测试里的期望值是用另一个独立实现（Python 的 `base58` 库）算出来的，不是拿我们自己的代码生成的，
+否则测试等于自己验证自己。
+
+### 3.6 限流、重试、指数退避
+
+服务商按 Key 限制请求速度。TronGrid 官方文档没有写死数字，只说「以控制台为准」；第三方资料称免费 Key 约
+**每天 10 万次、每秒 15 次**，超了会返回 429 或封禁 30 秒（返回 403）。我们的对策：
+
+1. **先限速**：`RateLimiter` 保证每秒不超过 `node.http.max-requests-per-second`（默认 10，留余量）
+2. **再重试**：遇到 429、403、5xx、网络错误时，等 1 秒、2 秒、4 秒……（最长 30 秒，再加一点随机抖动）后重试，
+   最多 `node.http.max-attempts` 次。服务端如果在 `Retry-After` 头里说了等多久，就照它说的等
+3. **不该重试的不重试**：404（路径不存在）、节点返回 `{"Error": …}`（参数错误）重试也不会好，直接报错
+
+403 也重试，是因为 TronGrid 用 403 表示「限流封禁中」；但 403 也可能是 Key 填错了，所以报错信息里两种可能都会提示。
+
+### 3.7 配置为什么分三层，密钥为什么不进 Git
+
+```
+jar 内置 application.properties  →  config/local.properties  →  环境变量 TRON_API_KEY
+（默认值，提交到 Git，有人审查）    （你本机的，不提交）           （部署到服务器时用）
+```
+
+后面的覆盖前面的。Key 一旦提交到 GitHub，就算之后删掉，历史记录里也还在，只能作废重新申请。
+`.gitignore` 里已经写了 `config/local.properties`，Git 会忽略它。
+
+## 4. 额度够不够用：先算一笔账
+
+每个块至少要 2 次请求（取块 + 取回执）。TRON 一天约 28,800 个块：
+
+| 用途 | 每天请求数（估算） |
+|---|---|
+| 实时追尾（回执每块 1 次；取块可以攒 10 个块批量取 1 次） | 约 3.2 万 |
+| 剩余可用于回填（按每天 10 万次的额度） | 约 6.8 万，相当于每天能补约 **2 天**的历史 |
+
+这就是「全量回填要等自建节点」的原因：TRON 从 2018 年 6 月上线，每天约 28,800 个块，到现在接近 9,000 万个块（估算，体检时会看到实际块号），用免费额度补完要好几年。
+阶段 3 会按这笔账设计追尾和回填的节奏。**额度以你 TronGrid 控制台显示的为准**，跑起来后在控制台核对实际用量。
+
+## 5. 在你的 Mac 上运行
+
+### 5.1 准备（只做一次）
+
+1. 确认装了 JDK 21 和 Maven。打开「终端」，输入：
+   ```bash
+   java -version    # 第一行应包含 "21"
+   mvn -v           # 应显示 Apache Maven 3.9.x
+   ```
+   没装的话（需要先装 Homebrew：https://brew.sh ）：
+   ```bash
+   brew install openjdk@21 maven
+   ```
+2. 把代码放到 AMLProject 文件夹（用 Git 和 GitHub 仓库关联起来，以后每个阶段 `git pull` 就能拿到新代码）：
+   ```bash
+   cd <你的 AMLProject 路径>
+   git init
+   git remote add origin https://github.com/CTW2000/AMLProjectDemo.git
+   git fetch origin
+   git checkout claude/project-thread-qigz6w
+   ```
+   （没用 `git clone`，是因为 clone 要求目标文件夹完全为空，而 macOS 常会在文件夹里放一个隐藏的 `.DS_Store`。）
+3. 填 API Key：
+   ```bash
+   cd tron-collector
+   cp config/local.properties.example config/local.properties
+   open -e config/local.properties     # 用文本编辑器打开，在 node.http.api-key= 后面粘贴你的 Key，保存
+   ```
+
+### 5.2 编译、测试、运行
+
+```bash
+mvn package                                   # 看到 BUILD SUCCESS 和 Tests run: 37, Failures: 0 即可
+java -jar target/tron-collector.jar probe     # 体检
+```
+
+### 5.3 怎么看体检结果
+
+| 检查项 | 期望看到 | 说明 |
+|---|---|---|
+| [1/5] 最新固化块号 | 一个 8 位数的块号，落后链头约 19 个块 | 落后太多（几百个）说明服务商节点有延迟 |
+| [2/5] 取块 | 几百笔交易，合约类型里 TriggerSmartContract 最多 | 大部分是 USDT 转账 |
+| [3/5] 回执 | 「交易数 = 回执数」打 ✓，还会抽一笔 USDT 转账 | **请打开它给的 Tronscan 链接，核对付款人、收款人、金额是否一致**，这是你亲手验证解析正确的第一步 |
+| [4/5] 批量取块 | 3 个块，块号连续、父哈希对得上 | 证明批量接口可用，回填时能省请求 |
+| [5/5] 内部交易 | 有或没有 | 没有 = 服务商没开启内部交易记录，这是已知限制 |
+
+最后一行是「结论：✓ 全部检查通过」或列出没通过的项。程序退出码：0 表示通过，1 表示有检查没过，2 表示参数或配置错误。
+
+### 5.4 常见问题
+
+- **一直重试，最后报 `UnresolvedAddressException`**：域名解析失败，检查网络。
+- **报 403**：可能是 Key 没填或填错，也可能是请求太快被临时封禁。先确认 `config/local.properties` 里的 Key。
+- **需要走代理才能访问外网**：运行时加 `-Djava.net.useSystemProxies=true`（用系统代理）或
+  `-Dhttps.proxyHost=127.0.0.1 -Dhttps.proxyPort=<端口>`，例如：
+  `java -Djava.net.useSystemProxies=true -jar target/tron-collector.jar probe`
+
+## 6. 单元测试测了什么
+
+`mvn test` 跑的测试都不联网，几秒钟跑完：
+
+| 测试类 | 测什么 |
+|---|---|
+| `TronAddressTest` | 7 组地址与独立实现的结果一致；topic 解码；抄错一个字符能被发现；各种非法输入会报错 |
+| `AppConfigTest` | 默认值不含 Key；本地文件覆盖默认值；环境变量覆盖本地文件；配置写错时报错信息清楚 |
+| `HttpJsonParserTest` | 区块、交易、回执、日志、内部交易的字段都读对；省略的默认值字段（如 0 号块没有 number）按 0 处理 |
+| `HttpTronNodeClientTest` | 在本机起一个假节点：Key 放在请求头里、日志不泄露 Key；429/403 后重试成功；重试用尽报错；参数错误不重试；节点返回了别的块号时报错 |
+
+测试里的 JSON 样例是按 java-tron 格式手写的（见 `src/test/resources/fixtures/README.md`）。阶段 1 会加入从
+TronGrid 真实抓取的数据做解析测试。
+
+## 7. 已知限制，以及下一阶段
+
+- 内部交易大概率拿不到（以体检第 5 项的实际结果为准），等自建节点。
+- `getnowblock` 会返回整个块（几百 KB），只为拿一个块号有点浪费；阶段 3 追尾时会改成「直接尝试取下一个块」，
+  省掉这次请求。
+- 下一阶段（阶段 1）：把块和回执解析成统一的转账记录（TRX、TRC10、TRC20、内部交易），并用真实数据 + Tronscan 抽样核对。

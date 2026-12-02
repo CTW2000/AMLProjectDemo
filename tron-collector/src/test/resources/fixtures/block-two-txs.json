@@ -1,0 +1,63 @@
+{
+  "blockID": "0000000004a817c8f5e6d7c8b9a0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192",
+  "block_header": {
+    "raw_data": {
+      "number": 78124999,
+      "txTrieRoot": "1111111111111111111111111111111111111111111111111111111111111111",
+      "witness_address": "41a2726afbecbd8e936000ed684cef5e2f5cf43008",
+      "parentHash": "0000000004a817c7aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "version": 32,
+      "timestamp": 1764655200000
+    },
+    "witness_signature": "abcd"
+  },
+  "transactions": [
+    {
+      "ret": [{"contractRet": "SUCCESS"}],
+      "signature": ["ef01"],
+      "txID": "aa00000000000000000000000000000000000000000000000000000000000001",
+      "raw_data": {
+        "contract": [{
+          "parameter": {
+            "value": {
+              "amount": 1500000,
+              "owner_address": "41f44c6939d38b42e0ecee6c2ae0aef4468167a771",
+              "to_address": "4160076f9fa39ed01a0ead2b129835558de4cdc7cc"
+            },
+            "type_url": "type.googleapis.com/protocol.TransferContract"
+          },
+          "type": "TransferContract"
+        }],
+        "ref_block_bytes": "17c6",
+        "ref_block_hash": "0123456789abcdef",
+        "expiration": 1764655257000,
+        "timestamp": 1764655197000
+      },
+      "raw_data_hex": "00"
+    },
+    {
+      "ret": [{"contractRet": "REVERT"}],
+      "signature": ["ef02"],
+      "txID": "aa00000000000000000000000000000000000000000000000000000000000002",
+      "raw_data": {
+        "contract": [{
+          "parameter": {
+            "value": {
+              "data": "a9059cbb000000000000000000000000421d91e024677c40d123e906996dc2fd5abddd640000000000000000000000000000000000000000000000000000000005f5e100",
+              "owner_address": "41f44c6939d38b42e0ecee6c2ae0aef4468167a771",
+              "contract_address": "41a614f803b6fd780986a42c78ec9c7f77e6ded13c"
+            },
+            "type_url": "type.googleapis.com/protocol.TriggerSmartContract"
+          },
+          "type": "TriggerSmartContract"
+        }],
+        "ref_block_bytes": "17c6",
+        "ref_block_hash": "0123456789abcdef",
+        "expiration": 1764655257000,
+        "fee_limit": 100000000,
+        "timestamp": 1764655197000
+      },
+      "raw_data_hex": "00"
+    }
+  ]
+}

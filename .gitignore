@@ -1,0 +1,13 @@
+# 编译产物
+target/
+
+# 本地配置与密钥：绝不提交
+**/config/local.properties
+.env
+*.env
+
+# IDE 与系统文件
+.idea/
+*.iml
+.vscode/
+.DS_Store

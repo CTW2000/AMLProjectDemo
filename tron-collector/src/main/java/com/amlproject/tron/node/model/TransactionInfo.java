@@ -1,0 +1,72 @@
+package com.amlproject.tron.node.model;
+
+import java.util.List;
+
+/**
+ * 交易回执：节点执行交易后生成的结果。USDT 等 TRC20 转账的收款人和金额要从这里的事件日志读。
+ *
+ * @param txId                 交易哈希，和 {@link Transaction#txId()} 对应
+ * @param blockNumber          所在块号
+ * @param blockTimestampMs     所在块时间（毫秒）
+ * @param feeSun               实际花费的 TRX 手续费，单位 sun（1 TRX = 1,000,000 sun）
+ * @param failed               交易是否失败（回执 result = FAILED）
+ * @param receiptResult        智能合约执行结果，如 SUCCESS、REVERT；普通转账一般为 null
+ * @param contractAddress      被调用的合约地址（41 开头十六进制），非合约调用时为 null
+ * @param logs                 事件日志，TRC20 Transfer 事件就在这里
+ * @param internalTransactions 内部交易（合约执行中转出的 TRX/TRC10）。节点没开启记录时永远为空
+ */
+public record TransactionInfo(
+        String txId,
+        long blockNumber,
+        long blockTimestampMs,
+        long feeSun,
+        boolean failed,
+        String receiptResult,
+        String contractAddress,
+        List<Log> logs,
+        List<InternalTransaction> internalTransactions) {
+
+    public TransactionInfo {
+        logs = List.copyOf(logs);
+        internalTransactions = List.copyOf(internalTransactions);
+    }
+
+    /**
+     * 一条事件日志。
+     *
+     * @param address 发出事件的合约地址：20 字节十六进制，<b>不带</b> 41 前缀
+     * @param topics  topics[0] 是事件签名的哈希；其余是带 indexed 标记的参数
+     * @param data    其余参数，十六进制
+     */
+    public record Log(String address, List<String> topics, String data) {
+        public Log {
+            topics = List.copyOf(topics);
+        }
+    }
+
+    /**
+     * 一笔内部交易。
+     *
+     * @param hash              内部交易哈希
+     * @param callerAddress     发起方（41 开头十六进制）
+     * @param transferToAddress 接收方（41 开头十六进制）
+     * @param callValues        转移的金额，每项是一种币（tokenId 为 null 表示 TRX，单位 sun）
+     * @param note              类型说明（十六进制编码的文本，如 "call"），可能为 null
+     * @param rejected          是否被回滚
+     */
+    public record InternalTransaction(
+            String hash,
+            String callerAddress,
+            String transferToAddress,
+            List<CallValue> callValues,
+            String note,
+            boolean rejected) {
+        public InternalTransaction {
+            callValues = List.copyOf(callValues);
+        }
+    }
+
+    /** 内部交易里转移的一种币和金额。 */
+    public record CallValue(long amount, String tokenId) {
+    }
+}

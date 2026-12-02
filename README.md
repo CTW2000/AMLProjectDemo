@@ -1,0 +1,44 @@
+# AMLProjectDemo
+
+自建 AML（反洗钱）系统。从 TRON 链上的原始数据开始，一层层往上搭：
+
+| 层 | 内容 | 状态 |
+|---|---|---|
+| 第一层（L1+L2） | 从节点拉区块和回执 → 解析成转账记录 → 写入 ClickHouse | **进行中** |
+| 第二层（L3） | 按地址计算特征：账龄、快进快出、对手方集中度、N 跳风险暴露…… | 未开始 |
+| 第三层及以上 | 标签、规则、评分、KYT 接口、告警、调查画布 | 未开始 |
+
+## 目录
+
+```
+tron-collector/     第一层的采集程序（Java 21 + Maven）
+  src/main/java/    程序代码
+  src/test/java/    单元测试
+  config/           本地配置模板（你的 API Key 放这里，不提交）
+docs/               每个阶段的学习笔记（中文）
+```
+
+## 当前进度：第一层分 5 个阶段
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| 0 | 工程骨架、取块接口、TronGrid 实现、`probe` 体检命令 | 代码完成，待在真实节点上验证 |
+| 1 | 解析：TRX、TRC10、TRC20（USDT 等）、内部交易 → 统一转账记录 | 未开始 |
+| 2 | ClickHouse 建表与写入，保证每个块只写一次 | 未开始 |
+| 3 | 实时追尾最新固化块 + 回填最近 N 天；限流、重试、断点续跑 | 未开始 |
+| 4 | 数据质量：块号连续性、USDT 余额对账、监控 | 未开始 |
+
+现阶段数据来自第三方节点服务商 TronGrid；自建节点就绪后改配置即可切换。
+
+## 快速开始
+
+需要：JDK 21、Maven 3.9+。
+
+```bash
+cd tron-collector
+cp config/local.properties.example config/local.properties   # 然后编辑它，填入 TronGrid API Key
+mvn package                                                   # 编译 + 跑单元测试 + 打包
+java -jar target/tron-collector.jar probe                     # 体检：连节点、取块、取回执
+```
+
+详细步骤和每一步在做什么，见 [docs/stage-0-skeleton-and-probe.md](docs/stage-0-skeleton-and-probe.md)。
