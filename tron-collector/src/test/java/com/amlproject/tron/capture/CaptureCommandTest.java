@@ -22,6 +22,7 @@ import java.time.Duration;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** 用本机假节点 + 假 Tronscan 测试 capture：挑样例、写文件、取对照数据。 */
@@ -72,7 +73,7 @@ class CaptureCommandTest {
                 "TRON-PRO-API-KEY", Duration.ofSeconds(2), Duration.ofSeconds(5), 1, 1000, Duration.ZERO));
              var tronscan = new TronscanClient(baseUrl, null)) {
             boolean ok = new CaptureCommand(node, tronscan, new PrintStream(buf, true, StandardCharsets.UTF_8), dir)
-                    .run(78124999L, 1);
+                    .run(78124999L, 1, false);
             assertTrue(ok, buf.toString(StandardCharsets.UTF_8));
         }
         String out = buf.toString(StandardCharsets.UTF_8);
@@ -93,5 +94,33 @@ class CaptureCommandTest {
         String firstTx = manifest.get(0).path("tx").asText();
         assertEquals("from-fake-tronscan", tronscan.path(firstTx).path("hash").asText());
         assertTrue(Files.exists(dir.resolve("block-78124999.json")));
+    }
+
+    @Test
+    void secondRunOnlyLooksForKindsThatStillHaveNoSample() throws Exception {
+        String first = capture(false);
+        assertTrue(first.contains("TRX 转账"), first);
+
+        String second = capture(false);
+        assertTrue(second.contains("已有样例的种类"), second);
+        String wanted = second.lines().filter(l -> l.startsWith("这次要找")).findFirst().orElseThrow();
+        assertFalse(wanted.contains("TRX 转账"), wanted);
+        assertFalse(wanted.contains("失败交易"), wanted);
+        assertTrue(wanted.contains("USDT 转账"), wanted);
+
+        String forced = capture(true);
+        assertFalse(forced.contains("已有样例的种类"), forced);
+        assertTrue(forced.contains("挑了 2 笔"), forced);
+    }
+
+    private String capture(boolean all) throws Exception {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        try (var node = new HttpTronNodeClient(new HttpTronNodeClient.Settings(baseUrl, baseUrl, null,
+                "TRON-PRO-API-KEY", Duration.ofSeconds(2), Duration.ofSeconds(5), 1, 1000, Duration.ZERO));
+             var tronscan = new TronscanClient(baseUrl, null)) {
+            new CaptureCommand(node, tronscan, new PrintStream(buf, true, StandardCharsets.UTF_8), dir)
+                    .run(78124999L, 1, all);
+        }
+        return buf.toString(StandardCharsets.UTF_8);
     }
 }

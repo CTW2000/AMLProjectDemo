@@ -47,6 +47,7 @@ import java.util.function.BiPredicate;
 public final class CaptureCommand {
 
     static final String USDT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+    static final String FAILED = "失败交易";
 
     /** 要找的交易种类：标签 → 判断条件。按这个顺序挑，每种挑第一笔。 */
     private static final Map<String, BiPredicate<Transaction, List<Transfer>>> CATEGORIES = new LinkedHashMap<>();
@@ -87,16 +88,35 @@ public final class CaptureCommand {
         this.outDir = outDir;
     }
 
+    /** 要找的全部种类（含「失败交易」），按挑选顺序。RealFixturesTest 用它检查样例是否齐全。 */
+    public static List<String> categoryLabels() {
+        List<String> labels = new ArrayList<>(CATEGORIES.keySet());
+        labels.add(FAILED);
+        return labels;
+    }
+
     /**
-     * 从 lastBlock 往前最多扫 scan 个块，每种交易挑一笔（还需要「失败交易」时也挑一笔）。
+     * 从 lastBlock 往前最多扫 scan 个块，每种交易挑一笔。
      *
-     * @return 是否成功写出样例
+     * @param all 为 false 时，输出目录里已有样例的种类不再重复抓，只补缺的
+     * @return 是否成功（写出了样例，或者样例本来就齐全）
      */
-    public boolean run(Long lastBlock, int scan) throws IOException, InterruptedException {
-        long last = lastBlock != null ? lastBlock : client.latestSolidifiedBlockNumber();
+    public boolean run(Long lastBlock, int scan, boolean all) throws IOException, InterruptedException {
         Files.createDirectories(outDir);
-        Set<String> missing = new LinkedHashSet<>(CATEGORIES.keySet());
-        missing.add("失败交易");
+        Set<String> missing = new LinkedHashSet<>(categoryLabels());
+        if (!all) {
+            Set<String> covered = coveredLabels(outDir);
+            missing.removeAll(covered);
+            if (!covered.isEmpty()) {
+                out.println("已有样例的种类（不重复抓，加 --all 可全部重抓）: " + covered);
+            }
+            if (missing.isEmpty()) {
+                out.println("✓ 每种交易都已经有样例了。");
+                return true;
+            }
+            out.println("这次要找: " + missing);
+        }
+        long last = lastBlock != null ? lastBlock : client.latestSolidifiedBlockNumber();
         int written = 0;
         for (long n = last; n > last - scan && n >= 0 && !missing.isEmpty(); n--) {
             RawBlock raw;
@@ -120,6 +140,25 @@ public final class CaptureCommand {
         return written > 0;
     }
 
+    /** 读输出目录里已有的 manifest-*.json，收集已经有样例的种类。 */
+    static Set<String> coveredLabels(Path dir) throws IOException {
+        Set<String> covered = new LinkedHashSet<>();
+        if (!Files.isDirectory(dir)) {
+            return covered;
+        }
+        List<Path> manifests;
+        try (var files = Files.list(dir)) {
+            manifests = files.filter(p -> p.getFileName().toString().matches("manifest-\\d+\\.json")).sorted().toList();
+        }
+        ObjectMapper reader = new ObjectMapper();
+        for (Path p : manifests) {
+            for (JsonNode item : reader.readTree(p.toFile())) {
+                item.path("labels").forEach(l -> covered.add(l.asText()));
+            }
+        }
+        return covered;
+    }
+
     /** 在一个块里为还缺的种类各挑第一笔，返回 块内序号 → 标签。 */
     private static Map<Integer, List<String>> pick(RawBlock raw, BlockExtraction extraction, Set<String> missing) {
         List<Transaction> txs = raw.parsed().block().transactions();
@@ -133,7 +172,7 @@ public final class CaptureCommand {
             List<Transfer> ts = transfersByTx.getOrDefault(i, List.of());
             TxSummary summary = extraction.transactions().get(i);
             for (String label : List.copyOf(missing)) {
-                boolean hit = label.equals("失败交易") ? !summary.success()
+                boolean hit = label.equals(FAILED) ? !summary.success()
                         : summary.success() && CATEGORIES.get(label).test(tx, ts);
                 if (hit) {
                     picked.computeIfAbsent(i, k -> new ArrayList<>()).add(label);

@@ -1,0 +1,6 @@
+{
+  "provider": "ZAN",
+  "note": "receipts_from_block / internal_tx_from_block：这个数据源从哪个块开始有回执、有内部交易。暂按已知有数据的最小块号填写，coverage 实测后更新。",
+  "receipts_from_block": 29999999,
+  "internal_tx_from_block": 88508271
+}

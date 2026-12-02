@@ -7,6 +7,7 @@ import com.amlproject.tron.extract.ParseCommand;
 import com.amlproject.tron.node.HttpTronNodeClient;
 import com.amlproject.tron.node.NodeClientFactory;
 import com.amlproject.tron.node.TronNodeClient;
+import com.amlproject.tron.probe.CoverageCommand;
 import com.amlproject.tron.probe.ProbeCommand;
 
 import java.io.PrintStream;
@@ -22,6 +23,7 @@ import java.nio.charset.StandardCharsets;
  *   java -jar target/tron-collector.jar parse                  解析最新固化块，打印转账统计和样例
  *   java -jar target/tron-collector.jar parse --block N --count 5 --show 3
  *   java -jar target/tron-collector.jar capture --scan 20      抓真实交易样例 + Tronscan 对照数据，存进测试目录
+ *   java -jar target/tron-collector.jar coverage               实测数据源的回执、内部交易从哪个块开始有
  * </pre>
  */
 public final class App {
@@ -40,6 +42,7 @@ public final class App {
                 case "probe" -> runProbe(args, out);
                 case "parse" -> runParse(args, out);
                 case "capture" -> runCapture(args, out);
+                case "coverage" -> runCoverage(args, out);
                 default -> {
                     out.println("未知命令: " + args[0]);
                     printUsage(out);
@@ -85,6 +88,7 @@ public final class App {
         Long block = null;
         int scan = 20;
         boolean withTronscan = true;
+        boolean all = false;
         java.nio.file.Path dir = java.nio.file.Path.of("src", "test", "resources", "fixtures", "real");
         for (int i = 1; i < args.length; i++) {
             switch (args[i]) {
@@ -97,6 +101,7 @@ public final class App {
                     dir = java.nio.file.Path.of(args[i]);
                 }
                 case "--no-tronscan" -> withTronscan = false;
+                case "--all" -> all = true;
                 default -> throw new IllegalArgumentException("capture 不认识的参数: " + args[i]);
             }
         }
@@ -114,7 +119,7 @@ public final class App {
                             config.getOptionalString("tronscan.api-key"))
                     : null;
             try {
-                return new CaptureCommand(http, tronscan, out, dir).run(block, scan) ? 0 : 1;
+                return new CaptureCommand(http, tronscan, out, dir).run(block, scan, all) ? 0 : 1;
             } finally {
                 if (tronscan != null) {
                     tronscan.close();
@@ -149,6 +154,31 @@ public final class App {
         }
     }
 
+    private static int runCoverage(String[] args, PrintStream out) {
+        long from = 0;
+        Long to = null;
+        int points = 20;
+        for (int i = 1; i < args.length; i++) {
+            switch (args[i]) {
+                case "--from" -> from = parseLong(args, ++i, "--from");
+                case "--to" -> to = parseLong(args, ++i, "--to");
+                case "--points" -> points = (int) parseLong(args, ++i, "--points");
+                default -> throw new IllegalArgumentException("coverage 不认识的参数: " + args[i]);
+            }
+        }
+        if (points < 2 || points > 100) {
+            throw new IllegalArgumentException("--points 取值 2–100");
+        }
+        if (to != null && to <= from) {
+            throw new IllegalArgumentException("--to 要大于 --from");
+        }
+        AppConfig config = AppConfig.load();
+        out.println("配置: " + config.localFileStatus());
+        try (TronNodeClient client = NodeClientFactory.create(config)) {
+            return new CoverageCommand(client, out).run(from, to, points) ? 0 : 1;
+        }
+    }
+
     private static long parseLong(String[] args, int i, String name) {
         if (i >= args.length) {
             throw new IllegalArgumentException(name + " 后面要跟一个数字");
@@ -177,11 +207,17 @@ public final class App {
                     --block <块号>   最后一个要解析的块（默认最新固化块）
                     --count <数量>   连续解析多少个块（默认 1，最多 100）
                     --show <数量>    每类转账打印几条样例（默认 3）
-                  capture            抓测试样例：每种交易挑一笔，存节点原始 JSON 和 Tronscan 的解析结果
+                  capture            抓测试样例：每种交易挑一笔，存节点原始 JSON 和 Tronscan 的解析结果。
+                                     目录里已有样例的种类会跳过，只补缺的
                     --block <块号>   从哪个块开始往前找（默认最新固化块）
                     --scan <数量>    最多找多少个块（默认 20）
                     --out <目录>     存到哪里（默认 src/test/resources/fixtures/real）
                     --no-tronscan    不取 Tronscan 对照数据
+                    --all            已有样例的种类也重新抓
+                  coverage           实测数据源的历史数据从哪个块开始完整（回执、内部交易）
+                    --from <块号>    范围起点（默认 0）
+                    --to <块号>      范围终点（默认最新固化块）
+                    --points <数量>  先等距抽查几个位置（默认 20），再在「从没有到有」的两点之间二分
 
                 配置: 默认值见 src/main/resources/application.properties，
                       API Key 写在 config/local.properties（从 config/local.properties.example 复制）
