@@ -5,6 +5,8 @@ import com.amlproject.tron.node.TronNodeClient;
 import com.amlproject.tron.node.model.Block;
 import com.amlproject.tron.node.model.Transaction;
 import com.amlproject.tron.node.model.TransactionInfo;
+import com.amlproject.tron.node.model.contract.TransferContract;
+import com.amlproject.tron.node.model.contract.TriggerSmartContract;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
@@ -37,8 +39,12 @@ class ProbeCommandTest {
 
         Block block(long n) {
             return new Block(n, "h" + n, "h" + (n - 1), 1_764_655_200_000L, "41a2726afbecbd8e936000ed684cef5e2f5cf43008",
-                    List.of(new Transaction("t" + n + "a", 0, "TransferContract", "SUCCESS", null),
-                            new Transaction("t" + n + "b", 1, "TriggerSmartContract", "SUCCESS", null)));
+                    List.of(new Transaction("t" + n + "a", 0, "SUCCESS", new TransferContract(
+                                    "41f44c6939d38b42e0ecee6c2ae0aef4468167a771",
+                                    "4160076f9fa39ed01a0ead2b129835558de4cdc7cc", 1_000_000)),
+                            new Transaction("t" + n + "b", 1, "SUCCESS", new TriggerSmartContract(
+                                    "41f44c6939d38b42e0ecee6c2ae0aef4468167a771",
+                                    "41a614f803b6fd780986a42c78ec9c7f77e6ded13c", "a9059cbb", 0, 0, 0))));
         }
 
         @Override

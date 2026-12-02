@@ -3,6 +3,7 @@ package com.amlproject.tron.node;
 import com.amlproject.tron.node.model.Block;
 import com.amlproject.tron.node.model.Transaction;
 import com.amlproject.tron.node.model.TransactionInfo;
+import com.amlproject.tron.node.model.contract.OtherContract;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -17,7 +18,7 @@ class BlockWithReceiptsTest {
     static Block block(long number, String... txIds) {
         List<Transaction> txs = new java.util.ArrayList<>();
         for (int i = 0; i < txIds.length; i++) {
-            txs.add(new Transaction(txIds[i], i, "TransferContract", "SUCCESS", null));
+            txs.add(new Transaction(txIds[i], i, "SUCCESS", new OtherContract("TransferContract", null)));
         }
         return new Block(number, "h" + number, "h" + (number - 1), 0, null, txs);
     }

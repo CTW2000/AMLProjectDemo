@@ -1,6 +1,10 @@
 package com.amlproject.tron;
 
+import com.amlproject.tron.capture.CaptureCommand;
+import com.amlproject.tron.capture.TronscanClient;
 import com.amlproject.tron.config.AppConfig;
+import com.amlproject.tron.extract.ParseCommand;
+import com.amlproject.tron.node.HttpTronNodeClient;
 import com.amlproject.tron.node.NodeClientFactory;
 import com.amlproject.tron.node.TronNodeClient;
 import com.amlproject.tron.probe.ProbeCommand;
@@ -15,6 +19,9 @@ import java.nio.charset.StandardCharsets;
  *   java -jar target/tron-collector.jar probe                  体检：连节点、取最新固化块和回执
  *   java -jar target/tron-collector.jar probe --block 78000000 体检指定的块
  *   java -jar target/tron-collector.jar probe --scan 20        检查内部交易时扫描 20 个块（默认 10）
+ *   java -jar target/tron-collector.jar parse                  解析最新固化块，打印转账统计和样例
+ *   java -jar target/tron-collector.jar parse --block N --count 5 --show 3
+ *   java -jar target/tron-collector.jar capture --scan 20      抓真实交易样例 + Tronscan 对照数据，存进测试目录
  * </pre>
  */
 public final class App {
@@ -31,6 +38,8 @@ public final class App {
         try {
             int code = switch (args[0]) {
                 case "probe" -> runProbe(args, out);
+                case "parse" -> runParse(args, out);
+                case "capture" -> runCapture(args, out);
                 default -> {
                     out.println("未知命令: " + args[0]);
                     printUsage(out);
@@ -41,6 +50,76 @@ public final class App {
         } catch (IllegalArgumentException | IllegalStateException e) {
             out.println("错误: " + e.getMessage());
             System.exit(2);
+        } catch (java.io.IOException e) {
+            out.println("错误: 写文件或访问网络失败: " + e);
+            System.exit(1);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            System.exit(1);
+        }
+    }
+
+    private static int runParse(String[] args, PrintStream out) {
+        Long block = null;
+        int count = 1;
+        int show = 3;
+        for (int i = 1; i < args.length; i++) {
+            switch (args[i]) {
+                case "--block" -> block = parseLong(args, ++i, "--block");
+                case "--count" -> count = (int) parseLong(args, ++i, "--count");
+                case "--show" -> show = (int) parseLong(args, ++i, "--show");
+                default -> throw new IllegalArgumentException("parse 不认识的参数: " + args[i]);
+            }
+        }
+        if (count < 1 || count > 100) {
+            throw new IllegalArgumentException("--count 取值 1–100（每个块要 2 次请求）");
+        }
+        AppConfig config = AppConfig.load();
+        out.println("配置: " + config.localFileStatus());
+        try (TronNodeClient client = NodeClientFactory.create(config)) {
+            return new ParseCommand(client, out).run(block, count, show) ? 0 : 1;
+        }
+    }
+
+    private static int runCapture(String[] args, PrintStream out) throws java.io.IOException, InterruptedException {
+        Long block = null;
+        int scan = 20;
+        boolean withTronscan = true;
+        java.nio.file.Path dir = java.nio.file.Path.of("src", "test", "resources", "fixtures", "real");
+        for (int i = 1; i < args.length; i++) {
+            switch (args[i]) {
+                case "--block" -> block = parseLong(args, ++i, "--block");
+                case "--scan" -> scan = (int) parseLong(args, ++i, "--scan");
+                case "--out" -> {
+                    if (++i >= args.length) {
+                        throw new IllegalArgumentException("--out 后面要跟一个目录");
+                    }
+                    dir = java.nio.file.Path.of(args[i]);
+                }
+                case "--no-tronscan" -> withTronscan = false;
+                default -> throw new IllegalArgumentException("capture 不认识的参数: " + args[i]);
+            }
+        }
+        if (scan < 1 || scan > 200) {
+            throw new IllegalArgumentException("--scan 取值 1–200（每个块要 2 次请求）");
+        }
+        AppConfig config = AppConfig.load();
+        out.println("配置: " + config.localFileStatus());
+        try (TronNodeClient client = NodeClientFactory.create(config)) {
+            if (!(client instanceof HttpTronNodeClient http)) {
+                throw new IllegalStateException("capture 只支持 HTTP 节点（node.type=http）");
+            }
+            TronscanClient tronscan = withTronscan
+                    ? new TronscanClient(config.getString("tronscan.base-url"),
+                            config.getOptionalString("tronscan.api-key"))
+                    : null;
+            try {
+                return new CaptureCommand(http, tronscan, out, dir).run(block, scan) ? 0 : 1;
+            } finally {
+                if (tronscan != null) {
+                    tronscan.close();
+                }
+            }
         }
     }
 
@@ -93,6 +172,16 @@ public final class App {
                   probe              体检：连节点，取最新固化块、回执，检查批量接口和内部交易
                     --block <块号>   指定要检查的块（默认最新固化块）
                     --scan <数量>    检查内部交易时扫描多少个块（默认 10，每个块 1 次请求）
+
+                  parse              解析块：打印各类转账的数量和样例，拿去 Tronscan 核对
+                    --block <块号>   最后一个要解析的块（默认最新固化块）
+                    --count <数量>   连续解析多少个块（默认 1，最多 100）
+                    --show <数量>    每类转账打印几条样例（默认 3）
+                  capture            抓测试样例：每种交易挑一笔，存节点原始 JSON 和 Tronscan 的解析结果
+                    --block <块号>   从哪个块开始往前找（默认最新固化块）
+                    --scan <数量>    最多找多少个块（默认 20）
+                    --out <目录>     存到哪里（默认 src/test/resources/fixtures/real）
+                    --no-tronscan    不取 Tronscan 对照数据
 
                 配置: 默认值见 src/main/resources/application.properties，
                       API Key 写在 config/local.properties（从 config/local.properties.example 复制）

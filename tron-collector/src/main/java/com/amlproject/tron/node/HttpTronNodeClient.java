@@ -280,6 +280,29 @@ public final class HttpTronNodeClient implements TronNodeClient {
         return infos;
     }
 
+    /** 节点原样返回的块和回执 JSON，加上解析、核对后的结果。capture 命令用它抓测试样例。 */
+    public record RawBlock(JsonNode blockJson, JsonNode transactionInfosJson, BlockWithReceipts parsed) {
+    }
+
+    /**
+     * 取一个块和它的回执，同时保留原始 JSON。和 {@link #getBlockWithReceipts} 一样会核对回执和交易一一对应。
+     */
+    public RawBlock fetchRaw(long number) {
+        requireNonNegative(number);
+        if (!isFinal(number)) {
+            throw new IncompleteDataException(notFinalMessage(number));
+        }
+        JsonNode blockJson = post(dataUrl, dataPrefix + "/getblockbynum", "{\"num\":" + number + "}");
+        Block block = HttpJsonParser.parseBlock(blockJson)
+                .orElseThrow(() -> new IncompleteDataException("节点上还没有块 " + number));
+        if (block.number() != number) {
+            throw new NodeException("请求块 " + number + "，节点却返回了块 " + block.number());
+        }
+        JsonNode infosJson = post(dataUrl, dataPrefix + "/gettransactioninfobyblocknum", "{\"num\":" + number + "}");
+        return new RawBlock(blockJson, infosJson,
+                BlockWithReceipts.of(block, HttpJsonParser.parseTransactionInfos(infosJson)));
+    }
+
     @Override
     public long requestCount() {
         return requestCount.get();

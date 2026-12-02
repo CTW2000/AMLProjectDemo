@@ -1,0 +1,267 @@
+package com.amlproject.tron.extract;
+
+import com.amlproject.tron.address.TronAddress;
+import com.amlproject.tron.node.BlockWithReceipts;
+import com.amlproject.tron.node.model.Block;
+import com.amlproject.tron.node.model.Transaction;
+import com.amlproject.tron.node.model.TransactionInfo;
+import com.amlproject.tron.node.model.TransactionInfo.CallValue;
+import com.amlproject.tron.node.model.TransactionInfo.InternalTransaction;
+import com.amlproject.tron.node.model.TransactionInfo.Log;
+import com.amlproject.tron.node.model.contract.Contract;
+import com.amlproject.tron.node.model.contract.DelegateResourceContract;
+import com.amlproject.tron.node.model.contract.OtherContract;
+import com.amlproject.tron.node.model.contract.TransferAssetContract;
+import com.amlproject.tron.node.model.contract.TransferContract;
+import com.amlproject.tron.node.model.contract.TriggerSmartContract;
+import org.junit.jupiter.api.Test;
+
+import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/** 用手写的块测试解析规则：每条规则至少一个用例。真实链上数据的核对见 RealFixturesTest。 */
+class BlockExtractorTest {
+
+    static final long BLOCK = 88_000_000L;
+    static final long TIME = 1_764_655_200_000L;
+    static final String A_HEX = "41f44c6939d38b42e0ecee6c2ae0aef4468167a771";
+    static final String A = "TYEwQzpP3pL756LJMw99ohEmV4ATDBy3j2";
+    static final String B_HEX = "4160076f9fa39ed01a0ead2b129835558de4cdc7cc";
+    static final String B = TronAddress.hexToBase58(B_HEX);
+    static final String USDT_HEX = "41a614f803b6fd780986a42c78ec9c7f77e6ded13c";
+    static final String USDT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+    static final String FAKE_TOKEN_HEX = "41421d91e024677c40d123e906996dc2fd5abddd64";
+
+    /** 逐笔拼一个块：每笔交易配一条回执。 */
+    static final class Builder {
+        final List<Transaction> txs = new ArrayList<>();
+        final List<TransactionInfo> infos = new ArrayList<>();
+
+        Builder tx(String ret, Contract c, TransactionInfo info) {
+            txs.add(new Transaction(info.txId(), txs.size(), ret, c));
+            infos.add(info);
+            return this;
+        }
+
+        Builder ok(Contract c) {
+            return tx("SUCCESS", c, receipt(txs.size(), false, List.of(), List.of()));
+        }
+
+        BlockExtraction extract() {
+            Block b = new Block(BLOCK, "hash", "parent", TIME, null, txs);
+            return new BlockExtractor().extract(BlockWithReceipts.of(b, infos));
+        }
+    }
+
+    static TransactionInfo receipt(int i, boolean failed, List<Log> logs, List<InternalTransaction> internals) {
+        return new TransactionInfo("tx" + i, BLOCK, TIME, 0, failed, null, null, logs, internals);
+    }
+
+    static String topic(String hex41) {
+        return "000000000000000000000000" + hex41.substring(2);
+    }
+
+    static Log transferLog(String tokenHex41, String fromHex41, String toHex41, long amount) {
+        return new Log(tokenHex41.substring(2),
+                List.of(BlockExtractor.TRANSFER_TOPIC, topic(fromHex41), topic(toHex41)),
+                String.format("%064x", amount));
+    }
+
+    static TriggerSmartContract callUsdt() {
+        return new TriggerSmartContract(A_HEX, USDT_HEX, "a9059cbb", 0, 0, 0);
+    }
+
+    @Test
+    void trxTransfer() {
+        BlockExtraction r = new Builder().ok(new TransferContract(A_HEX, B_HEX, 1_500_000)).extract();
+        assertEquals(1, r.transfers().size());
+        Transfer t = r.transfers().get(0);
+        assertEquals(TransferType.TRX, t.type());
+        assertEquals("TRX", t.token());
+        assertEquals(A, t.fromAddress());
+        assertEquals(B, t.toAddress());
+        assertEquals(BigInteger.valueOf(1_500_000), t.amountRaw());
+        assertEquals(-1, t.logIndex());
+        assertEquals(BLOCK, t.blockNumber());
+        assertEquals(TIME, t.blockTimeMs());
+        assertEquals("tx0", t.txHash());
+    }
+
+    @Test
+    void trc10Transfer() {
+        Transfer t = new Builder().ok(new TransferAssetContract(A_HEX, B_HEX, "1002000", 77))
+                .extract().transfers().get(0);
+        assertEquals(TransferType.TRC10, t.type());
+        assertEquals("1002000", t.token());
+        assertEquals(BigInteger.valueOf(77), t.amountRaw());
+    }
+
+    @Test
+    void usdtTransferComesFromTheReceiptLog() {
+        Builder b = new Builder();
+        b.tx("SUCCESS", callUsdt(), receipt(0, false, List.of(transferLog(USDT_HEX, A_HEX, B_HEX, 100_000_000)),
+                List.of()));
+        BlockExtraction r = b.extract();
+        assertEquals(1, r.transfers().size(), "调用本身不产生转账，转账来自事件日志");
+        Transfer t = r.transfers().get(0);
+        assertEquals(TransferType.TRC20, t.type());
+        assertEquals(USDT, t.token());
+        assertEquals(A, t.fromAddress());
+        assertEquals(B, t.toAddress());
+        assertEquals(BigInteger.valueOf(100_000_000), t.amountRaw());
+        assertEquals(0, t.logIndex());
+    }
+
+    @Test
+    void fakeUsdtIsIdentifiedByTheEmittingContract() {
+        Builder b = new Builder();
+        b.tx("SUCCESS", callUsdt(), receipt(0, false, List.of(transferLog(FAKE_TOKEN_HEX, A_HEX, B_HEX, 1)), List.of()));
+        Transfer t = b.extract().transfers().get(0);
+        assertEquals(TronAddress.hexToBase58(FAKE_TOKEN_HEX), t.token(), "代币 = 发出事件的合约，而不是被调用的合约");
+    }
+
+    @Test
+    void zeroAmountTrc20IsKeptForAddressPoisoningDetection() {
+        Builder b = new Builder();
+        b.tx("SUCCESS", callUsdt(), receipt(0, false, List.of(transferLog(USDT_HEX, A_HEX, B_HEX, 0)), List.of()));
+        Transfer t = b.extract().transfers().get(0);
+        assertEquals(BigInteger.ZERO, t.amountRaw());
+    }
+
+    @Test
+    void failedTransactionsProduceNoTransfersButKeepASummary() {
+        Builder b = new Builder();
+        b.tx("REVERT", callUsdt(), receipt(0, true, List.of(), List.of()));
+        b.tx("SUCCESS", new TransferContract(A_HEX, B_HEX, 5), receipt(1, true, List.of(), List.of()));
+        BlockExtraction r = b.extract();
+        assertTrue(r.transfers().isEmpty());
+        assertEquals(2, r.stats().failedTransactions());
+        assertFalse(r.transactions().get(0).success());
+        assertEquals("REVERT", r.transactions().get(0).contractRet());
+        assertFalse(r.transactions().get(1).success(), "回执说 FAILED 就算失败，哪怕 contractRet 是 SUCCESS");
+    }
+
+    @Test
+    void missingContractRetOnSystemContractCountsAsSuccess() {
+        Builder b = new Builder();
+        b.tx(null, new TransferContract(A_HEX, B_HEX, 5), receipt(0, false, List.of(), List.of()));
+        assertEquals(1, b.extract().transfers().size());
+    }
+
+    @Test
+    void callValueIsATrxTransferToTheContract() {
+        BlockExtraction r = new Builder()
+                .ok(new TriggerSmartContract(A_HEX, USDT_HEX, "", 3_000_000, 40, 1002000)).extract();
+        assertEquals(2, r.transfers().size());
+        Transfer trx = r.transfers().get(0);
+        assertEquals(TransferType.TRX, trx.type());
+        assertEquals(USDT, trx.toAddress());
+        assertEquals(BigInteger.valueOf(3_000_000), trx.amountRaw());
+        Transfer trc10 = r.transfers().get(1);
+        assertEquals(TransferType.TRC10, trc10.type());
+        assertEquals("1002000", trc10.token());
+        assertEquals(BigInteger.valueOf(40), trc10.amountRaw());
+    }
+
+    @Test
+    void internalTransactionsSkipRejectedAndZeroValues() {
+        List<InternalTransaction> internals = List.of(
+                new InternalTransaction("i1", USDT_HEX, B_HEX, List.of(new CallValue(2_000_000, null)), "63616c6c", false),
+                new InternalTransaction("i2", USDT_HEX, B_HEX, List.of(new CallValue(9, null)), null, true),
+                new InternalTransaction("i3", USDT_HEX, A_HEX, List.of(new CallValue(0, null)), null, false),
+                new InternalTransaction("i4", USDT_HEX, A_HEX,
+                        List.of(new CallValue(5, null), new CallValue(6, "1002000")), null, false));
+        Builder b = new Builder();
+        b.tx("SUCCESS", callUsdt(), receipt(0, false, List.of(), internals));
+        List<Transfer> ts = b.extract().transfers();
+        assertEquals(3, ts.size(), "被回滚的和金额为 0 的不算");
+        assertEquals(List.of(0, 1, 2), ts.stream().map(Transfer::logIndex).toList(), "同一笔交易内编号不重复");
+        assertTrue(ts.stream().allMatch(t -> t.type() == TransferType.INTERNAL));
+        assertEquals(USDT, ts.get(0).fromAddress());
+        assertEquals(B, ts.get(0).toAddress());
+        assertEquals("TRX", ts.get(1).token());
+        assertEquals("1002000", ts.get(2).token());
+    }
+
+    @Test
+    void nftAndMalformedTransferLogsAreCountedNotGuessed() {
+        Log nft = new Log(USDT_HEX.substring(2), List.of(BlockExtractor.TRANSFER_TOPIC, topic(A_HEX), topic(B_HEX),
+                String.format("%064x", 7)), "");
+        Log noData = new Log(USDT_HEX.substring(2), List.of(BlockExtractor.TRANSFER_TOPIC, topic(A_HEX), topic(B_HEX)), "");
+        Log notAnAddress = new Log(USDT_HEX.substring(2), List.of(BlockExtractor.TRANSFER_TOPIC,
+                "ff" + topic(A_HEX).substring(2), topic(B_HEX)), String.format("%064x", 1));
+        Log otherEvent = new Log(USDT_HEX.substring(2), List.of("8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925",
+                topic(A_HEX), topic(B_HEX)), String.format("%064x", 1));
+        Builder b = new Builder();
+        b.tx("SUCCESS", callUsdt(), receipt(0, false, List.of(nft, noData, notAnAddress, otherEvent), List.of()));
+        BlockExtraction r = b.extract();
+        assertTrue(r.transfers().isEmpty());
+        assertEquals(1, r.stats().nonFungibleTransferLogs());
+        assertEquals(2, r.stats().malformedTransferLogs());
+    }
+
+    @Test
+    void unindexedTransferEventIsDecodedFromData() {
+        String data = topic(A_HEX) + topic(B_HEX) + String.format("%064x", 42);
+        Log log = new Log(USDT_HEX.substring(2), List.of(BlockExtractor.TRANSFER_TOPIC), data);
+        Builder b = new Builder();
+        b.tx("SUCCESS", callUsdt(), receipt(0, false, List.of(log), List.of()));
+        Transfer t = b.extract().transfers().get(0);
+        assertEquals(A, t.fromAddress());
+        assertEquals(B, t.toAddress());
+        assertEquals(BigInteger.valueOf(42), t.amountRaw());
+    }
+
+    @Test
+    void summaryCarriesTargetFeeAndResources() {
+        TransactionInfo info = new TransactionInfo("tx0", BLOCK, TIME, 13_844_850, false, "SUCCESS", USDT_HEX,
+                List.of(), List.of(), new TransactionInfo.Resources(64_285, 13_499_850, 0, 345_000));
+        Builder b = new Builder();
+        b.tx("SUCCESS", callUsdt(), info);
+        b.ok(new DelegateResourceContract(A_HEX, B_HEX, "ENERGY", 1, false, 0));
+        b.ok(new OtherContract("VoteWitnessContract", A_HEX));
+        BlockExtraction r = b.extract();
+        TxSummary s = r.transactions().get(0);
+        assertEquals("TriggerSmartContract", s.contractType());
+        assertEquals(A, s.ownerAddress());
+        assertEquals(USDT, s.targetAddress());
+        assertEquals(13_844_850L, s.feeSun());
+        assertEquals(64_285L, s.energyUsageTotal());
+        assertEquals(13_499_850L, s.energyFeeSun());
+        assertEquals(345_000L, s.netFeeSun());
+        assertEquals(B, r.transactions().get(1).targetAddress(), "资源代理的对象是接收方");
+        assertNull(r.transactions().get(2).targetAddress());
+        assertEquals(1, r.stats().unparsedContractTypes().get("VoteWitnessContract"));
+    }
+
+    @Test
+    void transfersAreOrderedByTransactionThenTypeThenLogIndex() {
+        Builder b = new Builder();
+        b.tx("SUCCESS", new TriggerSmartContract(A_HEX, USDT_HEX, "", 1, 0, 0), receipt(0, false,
+                List.of(transferLog(USDT_HEX, A_HEX, B_HEX, 3), transferLog(USDT_HEX, B_HEX, A_HEX, 4)),
+                List.of(new InternalTransaction("i", USDT_HEX, B_HEX, List.of(new CallValue(9, null)), null, false))));
+        b.ok(new TransferContract(A_HEX, B_HEX, 1));
+        BlockExtraction r = b.extract();
+        assertEquals(List.of("0:TRX:-1", "0:TRC20:0", "0:TRC20:1", "0:INTERNAL:0", "1:TRX:-1"),
+                r.transfers().stream().map(t -> t.txIndex() + ":" + t.type() + ":" + t.logIndex()).toList());
+        assertEquals(2, r.stats().transfersByType().get(TransferType.TRX));
+        assertEquals(2, r.stats().transfersByType().get(TransferType.TRC20));
+        assertEquals(1, r.stats().transfersByType().get(TransferType.INTERNAL));
+        assertEquals(0, r.stats().transfersByType().get(TransferType.TRC10));
+    }
+
+    @Test
+    void contradictoryDataFailsTheWholeBlockInsteadOfWritingHalfARow() {
+        Builder b = new Builder();
+        b.ok(new TransferContract(A_HEX, null, 1));
+        IllegalStateException e = assertThrows(IllegalStateException.class, b::extract);
+        assertTrue(e.getMessage().contains("收款人"), e.getMessage());
+    }
+}

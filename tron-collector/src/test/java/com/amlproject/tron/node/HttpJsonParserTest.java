@@ -2,6 +2,13 @@ package com.amlproject.tron.node;
 
 import com.amlproject.tron.node.model.Block;
 import com.amlproject.tron.node.model.TransactionInfo;
+import com.amlproject.tron.node.model.contract.AccountCreateContract;
+import com.amlproject.tron.node.model.contract.DelegateResourceContract;
+import com.amlproject.tron.node.model.contract.OtherContract;
+import com.amlproject.tron.node.model.contract.TransferAssetContract;
+import com.amlproject.tron.node.model.contract.TransferContract;
+import com.amlproject.tron.node.model.contract.TriggerSmartContract;
+import com.amlproject.tron.node.model.contract.UnDelegateResourceContract;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
@@ -12,6 +19,7 @@ import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -37,13 +45,19 @@ class HttpJsonParserTest {
         assertEquals(0, trx.indexInBlock());
         assertEquals("TransferContract", trx.contractType());
         assertEquals("SUCCESS", trx.contractRet());
-        assertEquals(1500000L, trx.parameter().path("amount").asLong());
+        var transfer = assertInstanceOf(TransferContract.class, trx.contract());
+        assertEquals(1500000L, transfer.amount());
+        assertEquals("41f44c6939d38b42e0ecee6c2ae0aef4468167a771", transfer.ownerAddress());
+        assertEquals("4160076f9fa39ed01a0ead2b129835558de4cdc7cc", transfer.toAddress());
 
         var call = b.transactions().get(1);
         assertEquals(1, call.indexInBlock());
         assertEquals("TriggerSmartContract", call.contractType());
         assertEquals("REVERT", call.contractRet());
-        assertEquals("41a614f803b6fd780986a42c78ec9c7f77e6ded13c", call.parameter().path("contract_address").asText());
+        var trigger = assertInstanceOf(TriggerSmartContract.class, call.contract());
+        assertEquals("41a614f803b6fd780986a42c78ec9c7f77e6ded13c", trigger.contractAddress());
+        assertEquals(0L, trigger.callValue(), "call_value 缺失 = 0");
+        assertTrue(trigger.data().startsWith("a9059cbb"), "transfer(address,uint256) 的方法签名");
     }
 
     @Test
@@ -103,5 +117,54 @@ class HttpJsonParserTest {
     void emptyBlockReceiptsMayComeBackAsObject() throws IOException {
         assertTrue(HttpJsonParser.parseTransactionInfos(MAPPER.readTree("{}")).isEmpty());
         assertTrue(HttpJsonParser.parseTransactionInfos(MAPPER.readTree("[]")).isEmpty());
+    }
+
+    @Test
+    void parsesReceiptResources() throws IOException {
+        TransactionInfo usdt = HttpJsonParser.parseTransactionInfos(fixture("txinfos-two.json")).get(1);
+        assertEquals(64285L, usdt.resources().energyUsageTotal());
+        assertEquals(13499850L, usdt.resources().energyFeeSun());
+        assertEquals(345000L, usdt.resources().netFeeSun());
+        TransactionInfo plain = HttpJsonParser.parseTransactionInfos(fixture("txinfos-two.json")).get(0);
+        assertEquals(268L, plain.resources().netUsage());
+        assertEquals(0L, plain.resources().energyUsageTotal());
+    }
+
+    @Test
+    void parsesTrc10TransferAndDecodesAssetId() throws IOException {
+        var c = HttpJsonParser.parseContract("TransferAssetContract", MAPPER.readTree("""
+                {"amount": 5000, "asset_name": "31303032303030",
+                 "owner_address": "41f44c6939d38b42e0ecee6c2ae0aef4468167a771",
+                 "to_address": "4160076f9fa39ed01a0ead2b129835558de4cdc7cc"}"""));
+        var t = assertInstanceOf(TransferAssetContract.class, c);
+        assertEquals("1002000", t.assetId(), "asset_name 是代币 ID 字符串的十六进制");
+        assertEquals(5000L, t.amount());
+    }
+
+    @Test
+    void resourceDefaultsToBandwidthWhenOmitted() throws IOException {
+        var d = assertInstanceOf(DelegateResourceContract.class, HttpJsonParser.parseContract("DelegateResourceContract",
+                MAPPER.readTree("""
+                        {"owner_address": "41f44c6939d38b42e0ecee6c2ae0aef4468167a771",
+                         "receiver_address": "4160076f9fa39ed01a0ead2b129835558de4cdc7cc", "balance": 1000000}""")));
+        assertEquals("BANDWIDTH", d.resource(), "protobuf 枚举的第 0 个值是 BANDWIDTH，等于默认值时被省略");
+        assertFalse(d.lock());
+        var u = assertInstanceOf(UnDelegateResourceContract.class, HttpJsonParser.parseContract(
+                "UnDelegateResourceContract", MAPPER.readTree("""
+                        {"owner_address": "41f44c6939d38b42e0ecee6c2ae0aef4468167a771",
+                         "receiver_address": "4160076f9fa39ed01a0ead2b129835558de4cdc7cc",
+                         "balance": 1000000, "resource": "ENERGY"}""")));
+        assertEquals("ENERGY", u.resource());
+    }
+
+    @Test
+    void unknownTypesKeepTypeAndOwner() throws IOException {
+        var o = assertInstanceOf(OtherContract.class, HttpJsonParser.parseContract("VoteWitnessContract",
+                MAPPER.readTree("{\"owner_address\": \"41f44c6939d38b42e0ecee6c2ae0aef4468167a771\"}")));
+        assertEquals("VoteWitnessContract", o.type());
+        assertEquals("41f44c6939d38b42e0ecee6c2ae0aef4468167a771", o.ownerAddress());
+        var a = assertInstanceOf(AccountCreateContract.class, HttpJsonParser.parseContract("AccountCreateContract",
+                MAPPER.readTree("{\"owner_address\": \"41aa\", \"account_address\": \"41bb\"}")));
+        assertEquals("41bb", a.accountAddress());
     }
 }

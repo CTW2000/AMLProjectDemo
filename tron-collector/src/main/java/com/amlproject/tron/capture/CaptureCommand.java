@@ -1,0 +1,189 @@
+package com.amlproject.tron.capture;
+
+import com.amlproject.tron.extract.BlockExtraction;
+import com.amlproject.tron.extract.BlockExtractor;
+import com.amlproject.tron.extract.Transfer;
+import com.amlproject.tron.extract.TransferType;
+import com.amlproject.tron.extract.TxSummary;
+import com.amlproject.tron.node.HttpTronNodeClient;
+import com.amlproject.tron.node.HttpTronNodeClient.RawBlock;
+import com.amlproject.tron.node.NodeException;
+import com.amlproject.tron.node.model.Transaction;
+import com.amlproject.tron.node.model.contract.AccountCreateContract;
+import com.amlproject.tron.node.model.contract.DelegateResourceContract;
+import com.amlproject.tron.node.model.contract.FreezeBalanceV2Contract;
+import com.amlproject.tron.node.model.contract.OtherContract;
+import com.amlproject.tron.node.model.contract.TransferAssetContract;
+import com.amlproject.tron.node.model.contract.TransferContract;
+import com.amlproject.tron.node.model.contract.TriggerSmartContract;
+import com.amlproject.tron.node.model.contract.UnDelegateResourceContract;
+import com.amlproject.tron.node.model.contract.UnfreezeBalanceV2Contract;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.SerializationFeature;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+
+import java.io.IOException;
+import java.io.PrintStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.function.BiPredicate;
+
+/**
+ * capture 命令：从真实的块里挑出各种类型的交易各一笔，把节点原始 JSON 存成测试样例，
+ * 同时从 Tronscan 取同几笔交易的解析结果存下来，供 RealFixturesTest 逐笔核对。
+ *
+ * <p>为什么只挑几笔、不存整块：一个块有几百笔交易、1–2 MB，放进代码仓库太大；而每种类型有一两笔就能覆盖解析规则。
+ * 挑出来的交易在样例文件里会重新从 0 编号，所以样例里的「块内序号」和链上不同，核对时不比较序号。
+ */
+public final class CaptureCommand {
+
+    static final String USDT = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+
+    /** 要找的交易种类：标签 → 判断条件。按这个顺序挑，每种挑第一笔。 */
+    private static final Map<String, BiPredicate<Transaction, List<Transfer>>> CATEGORIES = new LinkedHashMap<>();
+
+    static {
+        CATEGORIES.put("TRX 转账", (tx, ts) -> tx.contract() instanceof TransferContract && !ts.isEmpty());
+        CATEGORIES.put("TRC10 转账", (tx, ts) -> tx.contract() instanceof TransferAssetContract && !ts.isEmpty());
+        CATEGORIES.put("USDT 转账", (tx, ts) -> ts.stream().anyMatch(t -> t.type() == TransferType.TRC20
+                && USDT.equals(t.token()) && t.amountRaw().signum() > 0));
+        CATEGORIES.put("其他 TRC20 转账", (tx, ts) -> ts.stream().anyMatch(t -> t.type() == TransferType.TRC20
+                && !USDT.equals(t.token()) && t.amountRaw().signum() > 0));
+        CATEGORIES.put("零金额 TRC20 转账", (tx, ts) -> ts.stream().anyMatch(t -> t.type() == TransferType.TRC20
+                && t.amountRaw().signum() == 0));
+        CATEGORIES.put("一笔交易多个 TRC20 转账（如 DEX 兑换）", (tx, ts) -> ts.stream()
+                .filter(t -> t.type() == TransferType.TRC20).count() >= 2);
+        CATEGORIES.put("调用合约附带 TRX", (tx, ts) -> tx.contract() instanceof TriggerSmartContract c
+                && c.callValue() > 0 && !ts.isEmpty());
+        CATEGORIES.put("内部交易", (tx, ts) -> ts.stream().anyMatch(t -> t.type() == TransferType.INTERNAL));
+        CATEGORIES.put("资源代理", (tx, ts) -> tx.contract() instanceof DelegateResourceContract);
+        CATEGORIES.put("收回代理", (tx, ts) -> tx.contract() instanceof UnDelegateResourceContract);
+        CATEGORIES.put("激活地址", (tx, ts) -> tx.contract() instanceof AccountCreateContract);
+        CATEGORIES.put("质押或解押", (tx, ts) -> tx.contract() instanceof FreezeBalanceV2Contract
+                || tx.contract() instanceof UnfreezeBalanceV2Contract);
+        CATEGORIES.put("其他类型", (tx, ts) -> tx.contract() instanceof OtherContract);
+    }
+
+    private final HttpTronNodeClient client;
+    private final TronscanClient tronscan;
+    private final PrintStream out;
+    private final Path outDir;
+    private final ObjectMapper mapper = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
+
+    /** @param tronscan 为 null 时不取 Tronscan 对照数据 */
+    public CaptureCommand(HttpTronNodeClient client, TronscanClient tronscan, PrintStream out, Path outDir) {
+        this.client = client;
+        this.tronscan = tronscan;
+        this.out = out;
+        this.outDir = outDir;
+    }
+
+    /**
+     * 从 lastBlock 往前最多扫 scan 个块，每种交易挑一笔（还需要「失败交易」时也挑一笔）。
+     *
+     * @return 是否成功写出样例
+     */
+    public boolean run(Long lastBlock, int scan) throws IOException, InterruptedException {
+        long last = lastBlock != null ? lastBlock : client.latestSolidifiedBlockNumber();
+        Files.createDirectories(outDir);
+        Set<String> missing = new LinkedHashSet<>(CATEGORIES.keySet());
+        missing.add("失败交易");
+        int written = 0;
+        for (long n = last; n > last - scan && n >= 0 && !missing.isEmpty(); n--) {
+            RawBlock raw;
+            try {
+                raw = client.fetchRaw(n);
+            } catch (NodeException e) {
+                out.printf("✗ 块 %,d 取数失败: %s%n", n, e.getMessage());
+                return false;
+            }
+            BlockExtraction extraction = new BlockExtractor().extract(raw.parsed());
+            Map<Integer, List<String>> picked = pick(raw, extraction, missing);
+            if (!picked.isEmpty()) {
+                write(n, raw, picked);
+                written++;
+            }
+        }
+        out.println();
+        out.println(missing.isEmpty() ? "✓ 每种交易都找到了样例。"
+                : "⚠ 这些种类在扫描范围内没找到（可加大 --scan 再试）: " + missing);
+        out.printf("共写出 %d 个块的样例到 %s，本次向节点发出 %d 次请求。%n", written, outDir, client.requestCount());
+        return written > 0;
+    }
+
+    /** 在一个块里为还缺的种类各挑第一笔，返回 块内序号 → 标签。 */
+    private static Map<Integer, List<String>> pick(RawBlock raw, BlockExtraction extraction, Set<String> missing) {
+        List<Transaction> txs = raw.parsed().block().transactions();
+        Map<Integer, List<Transfer>> transfersByTx = new TreeMap<>();
+        for (Transfer t : extraction.transfers()) {
+            transfersByTx.computeIfAbsent(t.txIndex(), k -> new ArrayList<>()).add(t);
+        }
+        Map<Integer, List<String>> picked = new TreeMap<>();
+        for (int i = 0; i < txs.size() && !missing.isEmpty(); i++) {
+            Transaction tx = txs.get(i);
+            List<Transfer> ts = transfersByTx.getOrDefault(i, List.of());
+            TxSummary summary = extraction.transactions().get(i);
+            for (String label : List.copyOf(missing)) {
+                boolean hit = label.equals("失败交易") ? !summary.success()
+                        : summary.success() && CATEGORIES.get(label).test(tx, ts);
+                if (hit) {
+                    picked.computeIfAbsent(i, k -> new ArrayList<>()).add(label);
+                    missing.remove(label);
+                }
+            }
+        }
+        return picked;
+    }
+
+    private void write(long n, RawBlock raw, Map<Integer, List<String>> picked)
+            throws IOException, InterruptedException {
+        ObjectNode block = raw.blockJson().deepCopy();
+        ArrayNode allTxs = (ArrayNode) raw.blockJson().path("transactions");
+        ArrayNode keptTxs = mapper.createArrayNode();
+        Set<String> keptIds = new LinkedHashSet<>();
+        for (int i : picked.keySet()) {
+            keptTxs.add(allTxs.get(i));
+            keptIds.add(allTxs.get(i).path("txID").asText());
+        }
+        block.set("transactions", keptTxs);
+
+        ArrayNode infos = mapper.createArrayNode();
+        for (JsonNode info : raw.transactionInfosJson()) {
+            if (keptIds.contains(info.path("id").asText())) {
+                infos.add(info);
+            }
+        }
+
+        ArrayNode manifest = mapper.createArrayNode();
+        ObjectNode tronscanResults = mapper.createObjectNode();
+        out.printf("块 %,d：挑了 %d 笔%n", n, picked.size());
+        for (Map.Entry<Integer, List<String>> e : picked.entrySet()) {
+            String hash = allTxs.get(e.getKey()).path("txID").asText();
+            ObjectNode item = manifest.addObject();
+            item.put("tx", hash);
+            item.put("index_in_block", e.getKey());
+            ArrayNode labels = item.putArray("labels");
+            e.getValue().forEach(labels::add);
+            out.printf("  %s  %s%n", hash, String.join("、", e.getValue()));
+            if (tronscan != null) {
+                tronscanResults.set(hash, tronscan.transactionInfo(hash));
+            }
+        }
+
+        mapper.writeValue(outDir.resolve("block-" + n + ".json").toFile(), block);
+        mapper.writeValue(outDir.resolve("txinfos-" + n + ".json").toFile(), infos);
+        mapper.writeValue(outDir.resolve("manifest-" + n + ".json").toFile(), manifest);
+        if (tronscan != null) {
+            mapper.writeValue(outDir.resolve("tronscan-" + n + ".json").toFile(), tronscanResults);
+        }
+    }
+}
