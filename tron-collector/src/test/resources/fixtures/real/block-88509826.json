@@ -1,0 +1,39 @@
+{
+  "blockID" : "0000000005468d8247d2590ae6aa21bb06dd944e32517735296a861e9734b8e6",
+  "block_header" : {
+    "raw_data" : {
+      "timestamp" : 1796203881000,
+      "txTrieRoot" : "a2e4ab78de655b919a59bca91c84883b87819263f4601e3f818cb226a07f39c6",
+      "parentHash" : "0000000005468d81aa40447f94ec79fde685f9c36efbca9f8911a95934f0b134",
+      "number" : 88509826,
+      "witness_address" : "413ce9a6b8ad08e5bb13b57a9d3782946a5efdb36d",
+      "version" : 39
+    },
+    "witness_signature" : "861a00b49eccccce146b5a8cb2e9359be599c3984d8a6fde7e456ff4e628b8a83ff03190b17a5b7c193469975d7036cf3714ec11a6a7ef21ff6b93e7ff88f4f200"
+  },
+  "transactions" : [ {
+    "raw_data" : {
+      "ref_block_bytes" : "8d7f",
+      "ref_block_hash" : "dad5be1d8ad2f54d",
+      "expiration" : 1796203932000,
+      "contract" : [ {
+        "parameter" : {
+          "value" : {
+            "owner_address" : "410f0c74a57d86e47c17c30b4a35842284c81e9496",
+            "frozen_balance" : 35000000000,
+            "resource" : "ENERGY"
+          },
+          "type_url" : "type.googleapis.com/protocol.FreezeBalanceV2Contract"
+        },
+        "type" : "FreezeBalanceV2Contract"
+      } ],
+      "timestamp" : 1796203872000
+    },
+    "signature" : [ "279938a6bb953e41a527c2c0c842f73ae938d7d46283caabd9dea01a2f4f261d84780f02c38a7e3b68c72cf6cc867b719c111dbd407b6dc2efb7f781909c20f400" ],
+    "ret" : [ {
+      "contractRet" : "SUCCESS"
+    } ],
+    "raw_data_hex" : "0a028d7f2208dad5be1d8ad2f54d40e0d2e3b0a3345a5c083612580a34747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e467265657a6542616c616e63655632436f6e747261637412200a15410f0c74a57d86e47c17c30b4a35842284c81e94961080bca6b1820118017080fedfb0a334",
+    "txID" : "f1814582c7bd0d3c65aab84e6f7c474eb4745dd59406c7fa1c339f6870e756f3"
+  } ]
+}

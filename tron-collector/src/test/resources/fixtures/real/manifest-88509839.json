@@ -1,0 +1,9 @@
+[ {
+  "tx" : "288c49f48a8c84664a4c5528513a32fe3a74e1172d998bfb51eee6988799c3be",
+  "index_in_block" : 195,
+  "labels" : [ "调用合约附带 TRX" ]
+}, {
+  "tx" : "68240b773022c191590dfdacd96becdf89833ad2113df3de444e3d8c43f12cb6",
+  "index_in_block" : 562,
+  "labels" : [ "其他类型" ]
+} ]

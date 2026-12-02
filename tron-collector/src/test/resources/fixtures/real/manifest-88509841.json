@@ -1,0 +1,9 @@
+[ {
+  "tx" : "934f3d8a0c0bb2e4f5b8cdcf42ea3677f95ea237ef64d0f30d95592bd684de84",
+  "index_in_block" : 686,
+  "labels" : [ "失败交易" ]
+}, {
+  "tx" : "432830fa6da3e37127d5a81eb519eae53496bff35ea298a9a55400123f8eec0a",
+  "index_in_block" : 851,
+  "labels" : [ "调用合约附带 TRX" ]
+} ]

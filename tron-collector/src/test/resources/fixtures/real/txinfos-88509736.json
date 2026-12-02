@@ -1,0 +1,20 @@
+[ {
+  "id" : "47b3e7e0bfdea0ab144a1e76af180bcf85a393a6ea41fcc0af6a36bea8d2a1ab",
+  "fee" : 6744900,
+  "blockNumber" : 88509736,
+  "blockTimeStamp" : 1796203611000,
+  "contractResult" : [ "0000000000000000000000000000000000000000000000000000000000000000" ],
+  "contract_address" : "41a614f803b6fd780986a42c78ec9c7f77e6ded13c",
+  "receipt" : {
+    "energy_fee" : 6399900,
+    "energy_usage_total" : 63999,
+    "net_fee" : 345000,
+    "result" : "SUCCESS",
+    "energy_penalty_total" : 49415
+  },
+  "log" : [ {
+    "address" : "a614f803b6fd780986a42c78ec9c7f77e6ded13c",
+    "topics" : [ "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef", "00000000000000000000000054518ad88a29c37fbeb35f360f583f6155fae7bf", "00000000000000000000000095dcbc5bbbef4ff19e7cd7e2d2a69f799c753704" ],
+    "data" : "0000000000000000000000000000000000000000000000000000000000000000"
+  } ]
+} ]
