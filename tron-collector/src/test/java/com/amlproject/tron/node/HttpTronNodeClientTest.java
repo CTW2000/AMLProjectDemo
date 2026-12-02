@@ -87,9 +87,13 @@ class HttpTronNodeClientTest {
     }
 
     private HttpTronNodeClient client(String apiKey, int maxAttempts) {
+        return client(apiKey, maxAttempts, Duration.ofMillis(200));
+    }
+
+    private HttpTronNodeClient client(String apiKey, int maxAttempts, Duration cooldown) {
         return new HttpTronNodeClient(new HttpTronNodeClient.Settings(
                 baseUrl + "/", baseUrl, apiKey, "TRON-PRO-API-KEY",
-                Duration.ofSeconds(2), Duration.ofSeconds(5), maxAttempts, 1000));
+                Duration.ofSeconds(2), Duration.ofSeconds(5), maxAttempts, 1000, cooldown));
     }
 
     private static String fixture(String name) throws IOException {
@@ -208,10 +212,96 @@ class HttpTronNodeClientTest {
             assertThrows(IllegalArgumentException.class, () -> c.getBlocks(0, 101));
             assertThrows(IllegalArgumentException.class, () -> c.getBlock(-1));
         }
-        reply("/walletsolidity/getblockbylimitnext", Reply.ok(fixture("blocks-range.json")));
+    }
+
+    @Test
+    void getBlocksRejectsOutOfRangeAndDuplicates() throws IOException {
+        reply("/walletsolidity/getblockbylimitnext",
+                Reply.ok(fixture("blocks-range.json")),   // 100、101，但只要 [100,101)
+                Reply.ok("{\"block\":[" + block(100) + "," + block(100) + "]}"));
         try (var c = client(null, 1)) {
-            NodeException e = assertThrows(NodeException.class, () -> c.getBlocks(100, 101));
-            assertTrue(e.getMessage().contains("区间外"));
+            NodeException outOfRange = assertThrows(NodeException.class, () -> c.getBlocks(100, 101));
+            assertTrue(outOfRange.getMessage().contains("区间外"), outOfRange.getMessage());
+            NodeException dup = assertThrows(NodeException.class, () -> c.getBlocks(100, 102));
+            assertTrue(dup.getMessage().contains("重复"), dup.getMessage());
+        }
+    }
+
+    @Test
+    void getBlocksReportsMissingBlocksAsIncomplete() {
+        // 少给了块：不能当成「这几个块不存在」，要让调用方稍后重试
+        reply("/walletsolidity/getblockbylimitnext",
+                Reply.ok("{\"block\":[" + block(100) + "]}"),
+                Reply.ok("{\"block\":[" + block(100) + "," + block(102) + "]}"),
+                Reply.ok("{}"));
+        try (var c = client(null, 1)) {
+            assertThrows(IncompleteDataException.class, () -> c.getBlocks(100, 103));
+            IncompleteDataException gap = assertThrows(IncompleteDataException.class, () -> c.getBlocks(100, 103));
+            assertTrue(gap.getMessage().contains("缺了块 101"), gap.getMessage());
+            assertThrows(IncompleteDataException.class, () -> c.getBlocks(100, 103));
+        }
+    }
+
+    private static String block(long n) {
+        return "{\"blockID\":\"b" + n + "\",\"block_header\":{\"raw_data\":{\"number\":" + n + "}}}";
+    }
+
+    @Test
+    void unexpectedReceiptShapeIsAnErrorNotAnEmptyBlock() {
+        reply("/walletsolidity/gettransactioninfobyblocknum",
+                Reply.ok("{\"code\":\"SERVER_BUSY\"}"),
+                Reply.ok("{}"));
+        try (var c = client(null, 1)) {
+            assertThrows(NodeException.class, () -> c.getTransactionInfos(5));
+            assertTrue(c.getTransactionInfos(5).isEmpty(), "{} 是节点表示「没有回执」的正常写法");
+        }
+    }
+
+    @Test
+    void blockWithReceiptsTurnsMissingBlockIntoIncomplete() {
+        reply("/walletsolidity/getblockbynum", Reply.ok("{}"));
+        try (var c = client(null, 1)) {
+            assertThrows(IncompleteDataException.class, () -> c.getBlockWithReceipts(5));
+        }
+    }
+
+    @Test
+    void rateLimitPausesBeforeRetrying() {
+        // 403 且没有 Retry-After：按配置的冷却时间（这里 300ms）暂停后再试
+        reply("/walletsolidity/getnowblock",
+                new Reply(403, "{\"success\":false}", false),
+                Reply.ok("{\"blockID\":\"x\",\"block_header\":{\"raw_data\":{\"number\":3}}}"));
+        try (var c = client(null, 3, Duration.ofMillis(300))) {
+            long start = System.nanoTime();
+            assertEquals(3L, c.latestSolidifiedBlockNumber());
+            long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+            assertTrue(elapsedMs >= 290, "应至少冷却 300ms，实际 " + elapsedMs);
+        }
+    }
+
+    @Test
+    void urlsAreRedactedWhenPrinted() {
+        assertEquals("https://api.trongrid.io", HttpTronNodeClient.redact("https://api.trongrid.io"));
+        assertEquals("http://10.0.0.10:8091", HttpTronNodeClient.redact("http://10.0.0.10:8091"));
+        assertEquals("https://go.getblock.io/***", HttpTronNodeClient.redact("https://go.getblock.io/abc123secret"));
+        assertEquals("https://x.example/***", HttpTronNodeClient.redact("https://x.example?apikey=secret"));
+
+        var settings = new HttpTronNodeClient.Settings("https://go.getblock.io/abc123secret",
+                "https://go.getblock.io/abc123secret", "k", "h", Duration.ofSeconds(1), Duration.ofSeconds(1),
+                1, 1, Duration.ZERO);
+        assertFalse(settings.toString().contains("abc123secret"));
+        try (var c = new HttpTronNodeClient(settings)) {
+            assertFalse(c.describe().contains("abc123secret"));
+        }
+    }
+
+    @Test
+    void badUrlsAreRejectedWithoutEchoingThem() {
+        for (String bad : new String[]{"ftp://host", "not a url with secret", "https://"}) {
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () ->
+                    new HttpTronNodeClient.Settings(bad, bad, null, "h", Duration.ofSeconds(1),
+                            Duration.ofSeconds(1), 1, 1, Duration.ZERO));
+            assertFalse(e.getMessage().contains("secret"), e.getMessage());
         }
     }
 

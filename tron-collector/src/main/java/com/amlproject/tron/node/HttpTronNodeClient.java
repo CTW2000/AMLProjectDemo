@@ -15,6 +15,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ThreadLocalRandom;
@@ -34,7 +35,13 @@ import java.util.concurrent.atomic.AtomicLong;
  * </ul>
  * /walletsolidity/ 开头的接口只返回固化数据，这是「只入库固化块」原则在取数这一步的保证。
  *
- * <p>可靠性处理：限速（不超过服务商 QPS）、超时、遇到限流/网络错误/服务端错误时按指数退避重试。
+ * <p>可靠性处理：
+ * <ul>
+ *   <li>限速：不超过配置的每秒请求数</li>
+ *   <li>被限流（429/403）：所有线程一起冷却（默认 30 秒，服务端给了 Retry-After 就按它的）</li>
+ *   <li>网络错误、服务端 5xx：按 1、2、4……秒指数退避重试</li>
+ *   <li>数据不完整（批量取块少了块）：抛 {@link IncompleteDataException}，由调用方稍后重试</li>
+ * </ul>
  */
 public final class HttpTronNodeClient implements TronNodeClient {
 
@@ -51,31 +58,45 @@ public final class HttpTronNodeClient implements TronNodeClient {
             Duration connectTimeout,
             Duration requestTimeout,
             int maxAttempts,
-            double maxRequestsPerSecond) {
+            double maxRequestsPerSecond,
+            Duration rateLimitCooldown) {
 
         public Settings {
-            fullNodeUrl = stripTrailingSlash(require(fullNodeUrl, "full-node-url"));
-            solidityNodeUrl = stripTrailingSlash(require(solidityNodeUrl, "solidity-node-url"));
+            fullNodeUrl = normalizeUrl(fullNodeUrl, "full-node-url");
+            solidityNodeUrl = normalizeUrl(solidityNodeUrl, "solidity-node-url");
             if (maxAttempts < 1) {
                 throw new IllegalArgumentException("max-attempts 至少为 1");
             }
+            if (rateLimitCooldown == null || rateLimitCooldown.isNegative()) {
+                throw new IllegalArgumentException("rate-limit-cooldown 不能为负数");
+            }
         }
 
-        private static String require(String v, String name) {
+        private static String normalizeUrl(String v, String name) {
             if (v == null || v.isBlank()) {
                 throw new IllegalArgumentException("缺少节点地址配置: " + name);
             }
-            return v.trim();
+            String url = v.trim();
+            if (url.endsWith("/")) {
+                url = url.substring(0, url.length() - 1);
+            }
+            try {
+                URI u = new URI(url);
+                if (u.getScheme() == null || u.getHost() == null
+                        || !(u.getScheme().equals("http") || u.getScheme().equals("https"))) {
+                    throw new IllegalArgumentException("节点地址 " + name + " 必须是 http(s)://主机[:端口] 的形式");
+                }
+            } catch (java.net.URISyntaxException e) {
+                // 不打印原值：有的服务商把 Key 放在 URL 里
+                throw new IllegalArgumentException("节点地址 " + name + " 格式不对（为避免泄露 Key，不打印原值）");
+            }
+            return url;
         }
 
-        private static String stripTrailingSlash(String url) {
-            return url.endsWith("/") ? url.substring(0, url.length() - 1) : url;
-        }
-
-        /** 打印用：故意不包含 API Key。 */
+        /** 打印用：不包含 API Key，地址只保留协议和主机。 */
         @Override
         public String toString() {
-            return "Settings[fullNodeUrl=" + fullNodeUrl + ", solidityNodeUrl=" + solidityNodeUrl
+            return "Settings[fullNodeUrl=" + redact(fullNodeUrl) + ", solidityNodeUrl=" + redact(solidityNodeUrl)
                     + ", apiKey=" + (apiKey == null ? "未配置" : "已配置") + "]";
         }
     }
@@ -136,14 +157,29 @@ public final class HttpTronNodeClient implements TronNodeClient {
         }
         JsonNode node = post(settings.solidityNodeUrl(), "/walletsolidity/getblockbylimitnext",
                 "{\"startNum\":" + startInclusive + ",\"endNum\":" + endExclusive + "}");
-        List<Block> blocks = HttpJsonParser.parseBlockList(node);
-        for (Block b : blocks) {
-            if (b.number() < startInclusive || b.number() >= endExclusive) {
-                throw new NodeException("请求块区间 [" + startInclusive + ", " + endExclusive
-                        + ")，节点返回了区间外的块 " + b.number());
+        List<Block> blocks = HttpJsonParser.parseBlockList(node).stream()
+                .sorted(Comparator.comparingLong(Block::number))
+                .toList();
+        // 必须不多不少、一个不重复：排序后块号恰好是 start, start+1, ..., end-1
+        String range = "[" + startInclusive + ", " + endExclusive + ")";
+        for (int i = 0; i < blocks.size(); i++) {
+            long actual = blocks.get(i).number();
+            long expected = startInclusive + i;
+            if (actual < startInclusive || actual >= endExclusive) {
+                throw new NodeException("请求块区间 " + range + "，节点返回了区间外的块 " + actual);
+            }
+            if (actual < expected) {
+                throw new NodeException("请求块区间 " + range + "，节点重复返回了块 " + actual);
+            }
+            if (actual > expected) {
+                throw new IncompleteDataException("请求块区间 " + range + "，节点缺了块 " + expected);
             }
         }
-        return blocks.stream().sorted(java.util.Comparator.comparingLong(Block::number)).toList();
+        if (blocks.size() != endExclusive - startInclusive) {
+            throw new IncompleteDataException("请求块区间 [" + startInclusive + ", " + endExclusive + ") 共 "
+                    + (endExclusive - startInclusive) + " 个块，节点只返回了 " + blocks.size() + " 个");
+        }
+        return blocks;
     }
 
     @Override
@@ -168,8 +204,9 @@ public final class HttpTronNodeClient implements TronNodeClient {
 
     @Override
     public String describe() {
-        return "HTTP " + settings.solidityNodeUrl()
-                + (settings.fullNodeUrl().equals(settings.solidityNodeUrl()) ? "" : "（链头: " + settings.fullNodeUrl() + "）")
+        return "HTTP " + redact(settings.solidityNodeUrl())
+                + (settings.fullNodeUrl().equals(settings.solidityNodeUrl())
+                        ? "" : "（链头: " + redact(settings.fullNodeUrl()) + "）")
                 + "，API Key " + (settings.apiKey() == null ? "未配置" : "已配置");
     }
 
@@ -179,11 +216,10 @@ public final class HttpTronNodeClient implements TronNodeClient {
     }
 
     /**
-     * 发一个 POST 请求并解析 JSON；失败时按指数退避重试，重试用尽抛 {@link NodeException}。
+     * 发一个 POST 请求并解析 JSON；失败时重试，重试用尽抛 {@link NodeException}。
      */
     JsonNode post(String baseUrl, String path, String jsonBody) {
-        URI uri = URI.create(baseUrl + path);
-        HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
                 .timeout(settings.requestTimeout())
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json")
@@ -196,6 +232,7 @@ public final class HttpTronNodeClient implements TronNodeClient {
         String lastError = null;
         for (int attempt = 1; attempt <= settings.maxAttempts(); attempt++) {
             Duration retryAfter = null;
+            boolean rateLimited = false;
             try {
                 rateLimiter.acquire();
                 requestCount.incrementAndGet();
@@ -210,7 +247,7 @@ public final class HttpTronNodeClient implements TronNodeClient {
                         // 200 但不是合法 JSON：多半是响应被截断，值得重试
                         throw new IOException("响应不是合法 JSON: " + snippet(bodyText), e);
                     }
-                    if (node == null) {
+                    if (node == null || node.isMissingNode()) {
                         throw new IOException("响应为空");
                     }
                     if (node.isObject() && node.has("Error")) {
@@ -223,6 +260,7 @@ public final class HttpTronNodeClient implements TronNodeClient {
                 if (!isRetryable(code)) {
                     throw new NodeException(path + " 请求失败: " + lastError + hintFor(code));
                 }
+                rateLimited = code == 429 || code == 403;
                 retryAfter = parseRetryAfter(resp);
             } catch (IOException e) {
                 lastError = describe(e);
@@ -232,17 +270,29 @@ public final class HttpTronNodeClient implements TronNodeClient {
             }
 
             if (attempt < settings.maxAttempts()) {
-                Duration delay = retryAfter != null ? retryAfter : backoff(attempt);
-                log.warn("{} 第 {}/{} 次失败（{}），{} 毫秒后重试", path, attempt, settings.maxAttempts(),
-                        lastError, delay.toMillis());
-                sleep(delay);
+                if (rateLimited) {
+                    // 被限流：让所有线程一起停下来冷却，而不是各自继续往封禁期里撞
+                    Duration cooldown = retryAfter != null ? retryAfter : settings.rateLimitCooldown();
+                    rateLimiter.pauseFor(cooldown);
+                    log.warn("{} 第 {}/{} 次被限流（{}），全部请求暂停 {} 秒后重试{}", path, attempt,
+                            settings.maxAttempts(), lastError, cooldown.toSeconds(),
+                            lastError.startsWith("HTTP 403") ? hintFor(403) : "");
+                } else {
+                    Duration delay = retryAfter != null ? retryAfter : backoff(attempt);
+                    log.warn("{} 第 {}/{} 次失败（{}），{} 毫秒后重试", path, attempt, settings.maxAttempts(),
+                            lastError, delay.toMillis());
+                    sleep(delay);
+                }
             }
         }
         throw new NodeException(path + " 重试 " + settings.maxAttempts() + " 次仍失败，最后一次: " + lastError
                 + (lastError != null && lastError.startsWith("HTTP 403") ? hintFor(403) : ""));
     }
 
-    /** 429=请求太频繁；403=TronGrid 限流后的临时封禁（也可能是 Key 无效）；5xx=服务端临时故障。 */
+    /**
+     * 哪些 HTTP 状态码值得重试：429=请求太频繁；403=TronGrid 限流后的临时封禁（也可能是 Key 无效）；
+     * 500/502/503/504=服务端或网关临时故障。其他（400、401、404 等）重试也不会好。
+     */
     static boolean isRetryable(int code) {
         return code == 429 || code == 403 || code == 500 || code == 502 || code == 503 || code == 504;
     }
@@ -267,7 +317,7 @@ public final class HttpTronNodeClient implements TronNodeClient {
         return resp.headers().firstValue("Retry-After").map(v -> {
             try {
                 long seconds = Long.parseLong(v.trim());
-                return Duration.ofSeconds(Math.max(0, Math.min(seconds, MAX_BACKOFF.toSeconds())));
+                return Duration.ofSeconds(Math.max(0, Math.min(seconds, MAX_BACKOFF.toSeconds() * 4)));
             } catch (NumberFormatException e) {
                 return null;
             }
@@ -286,6 +336,22 @@ public final class HttpTronNodeClient implements TronNodeClient {
     private static void requireNonNegative(long n) {
         if (n < 0) {
             throw new IllegalArgumentException("块号不能为负数: " + n);
+        }
+    }
+
+    /**
+     * 打印地址时只保留「协议://主机:端口」。有的服务商（如 GetBlock、QuickNode）把 Key 放在 URL 路径或参数里，
+     * 原样打印就会把 Key 写进日志。
+     */
+    static String redact(String url) {
+        try {
+            URI u = new URI(url);
+            String hostPort = u.getHost() + (u.getPort() >= 0 ? ":" + u.getPort() : "");
+            boolean hasMore = (u.getRawPath() != null && !u.getRawPath().isEmpty() && !u.getRawPath().equals("/"))
+                    || u.getRawQuery() != null;
+            return u.getScheme() + "://" + hostPort + (hasMore ? "/***" : "");
+        } catch (java.net.URISyntaxException | RuntimeException e) {
+            return "(地址已隐藏)";
         }
     }
 

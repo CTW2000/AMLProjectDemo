@@ -65,11 +65,21 @@ final class HttpJsonParser {
                 parameter.isMissingNode() ? null : parameter);
     }
 
-    /** 解析 gettransactioninfobyblocknum 的返回：一个数组；空块时节点可能返回 [] 或 {}。 */
+    /**
+     * 解析 gettransactioninfobyblocknum 的返回：一个数组。没有回执时节点返回 [] 或 {}。
+     *
+     * <p>注意：空列表既可能是「空块」，也可能是「这台节点上还没有这个块」（服务商后端有多台节点，高度略有差异）。
+     * 光看回执区分不了，所以要和块里的交易数对账，见 {@link BlockWithReceipts}。
+     * 其他形状（例如 {"code":"SERVER_BUSY"}）一律当错误，不能当成「没有数据」静默吞掉。
+     */
     static List<TransactionInfo> parseTransactionInfos(JsonNode node) {
         List<TransactionInfo> list = new ArrayList<>();
-        if (node == null || !node.isArray()) {
+        if (node != null && node.isObject() && node.isEmpty()) {
             return list;
+        }
+        if (node == null || !node.isArray()) {
+            throw new NodeException("回执接口返回了意外的格式: "
+                    + HttpTronNodeClient.snippet(String.valueOf(node)));
         }
         for (JsonNode info : node) {
             list.add(parseTransactionInfo(info));

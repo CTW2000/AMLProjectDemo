@@ -42,3 +42,4 @@ java -jar target/tron-collector.jar probe                     # 体检：连节�
 ```
 
 详细步骤和每一步在做什么，见 [docs/stage-0-skeleton-and-probe.md](docs/stage-0-skeleton-and-probe.md)。
+每个阶段的独立审查记录在 [docs/reviews/](docs/reviews/)。

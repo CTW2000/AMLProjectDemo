@@ -42,6 +42,17 @@ public interface TronNodeClient extends AutoCloseable {
     /** 取一个块里全部交易的回执（执行结果、手续费、事件日志、内部交易）。 */
     List<TransactionInfo> getTransactionInfos(long blockNumber);
 
+    /**
+     * 取一个块和它的全部回执，并核对两者是否一致（回执数 = 交易数，交易哈希一一对应）。
+     * 采集入库只应使用这个方法：它把「节点上还没有这个块」「回执缺了几条」这类情况变成
+     * {@link IncompleteDataException}，而不是静默当成空块。
+     */
+    default BlockWithReceipts getBlockWithReceipts(long number) {
+        Block block = getBlock(number).orElseThrow(() ->
+                new IncompleteDataException("节点上还没有块 " + number + "（可能还没固化，或服务商后端节点高度不一致）"));
+        return BlockWithReceipts.of(block, getTransactionInfos(number));
+    }
+
     /** 到目前为止发出的 HTTP/gRPC 请求次数（含重试），用来估算服务商额度消耗。 */
     long requestCount();
 

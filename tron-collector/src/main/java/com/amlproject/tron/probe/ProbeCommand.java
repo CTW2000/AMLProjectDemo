@@ -1,6 +1,7 @@
 package com.amlproject.tron.probe;
 
 import com.amlproject.tron.address.TronAddress;
+import com.amlproject.tron.node.BlockWithReceipts;
 import com.amlproject.tron.node.NodeException;
 import com.amlproject.tron.node.TronNodeClient;
 import com.amlproject.tron.node.model.Block;
@@ -14,27 +15,23 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Supplier;
 
 /**
- * 阶段 0 的「体检」命令：确认能连上节点、接口都能用、数据长得和预期一样。
+ * 阶段 0 的「体检」命令：确认能连上节点、接口都能用、数据长得和预期一样。只读，不写任何数据库。
  *
- * <p>它做 5 件事：
  * <ol>
  *   <li>查最新固化块号，并和最新块号比较，看固化落后多少</li>
  *   <li>取一个固化块，统计交易数和合约类型</li>
- *   <li>取这个块的全部回执，核对「交易数 = 回执数」，统计 TRC20/USDT 转账事件，挑一笔给你去 Tronscan 核对</li>
- *   <li>用 getblockbylimitnext 一次取几个块，确认批量接口可用</li>
+ *   <li>取这个块的全部回执，核对「回执和交易一一对应」，统计 TRC20/USDT 转账事件，挑一笔给你去 Tronscan 核对</li>
+ *   <li>用 getblockbylimitnext 一次取几个块，确认批量接口可用、块是连起来的</li>
  *   <li>扫最近若干个块的回执，看服务商有没有返回内部交易</li>
+ *   <li>取一个很早的块，确认节点有完整历史（不是只保留最近数据的 Lite 节点）</li>
  * </ol>
- * 不写任何数据库，只读不写。
  */
 public final class ProbeCommand {
 
@@ -44,12 +41,17 @@ public final class ProbeCommand {
     static final String USDT_BASE58 = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
     static final String USDT_LOG_HEX = "a614f803b6fd780986a42c78ec9c7f77e6ded13c";
     static final int USDT_DECIMALS = 6;
+    /** 第 6 项检查用的早期块（2018 年）。Lite FullNode 只保留最近 65,536 个块，取不到它。 */
+    static final long HISTORY_BLOCK = 1_000_000L;
+    /** 最新固化块偶尔在服务商的另一台后端节点上还没有，此时往前退几个块再试。 */
+    static final int FALLBACK_BLOCKS = 3;
 
     private static final DateTimeFormatter TIME_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.of("UTC"));
 
     private final TronNodeClient client;
     private final PrintStream out;
+    private int failures;
 
     public ProbeCommand(TronNodeClient client, PrintStream out) {
         this.client = client;
@@ -62,20 +64,20 @@ public final class ProbeCommand {
      * @return 是否全部检查通过
      */
     public boolean run(Long blockNumber, int scanBlocks) {
+        failures = 0;
         out.println("== TRON 节点体检（阶段 0）==");
         out.println("数据源: " + client.describe());
         out.println();
-        int failures = 0;
 
         // ---- 1. 固化块号 ----
-        out.println("[1/5] 最新固化块号");
-        Long solidified = timed(client::latestSolidifiedBlockNumber, "latestSolidifiedBlockNumber");
+        out.println("[1/6] 最新固化块号");
+        Long solidified = call(client::latestSolidifiedBlockNumber, "latestSolidifiedBlockNumber");
         if (solidified == null) {
             out.println("      ✗ 拿不到最新固化块号，后面的检查无法进行。");
-            return false;
+            return summary(false);
         }
         out.printf("      最新固化块: %,d%n", solidified);
-        Long head = timed(client::latestBlockNumber, "latestBlockNumber");
+        Long head = call(client::latestBlockNumber, "latestBlockNumber");
         if (head != null) {
             long lag = head - solidified;
             out.printf("      最新块（未固化）: %,d，固化块落后 %d 个块（约 %d 秒）%n", head, lag, lag * 3);
@@ -87,14 +89,21 @@ public final class ProbeCommand {
         // ---- 2. 取一个块 ----
         long target = blockNumber != null ? blockNumber : solidified;
         out.println();
-        out.printf("[2/5] 取块 %,d（getblockbynum）%n", target);
-        Optional<Block> maybeBlock = timed(() -> client.getBlock(target), "getBlock");
+        out.printf("[2/6] 取块 %,d（getblockbynum）%n", target);
+        Optional<Block> maybeBlock = call(() -> client.getBlock(target), "getBlock");
+        if (maybeBlock != null && maybeBlock.isEmpty() && blockNumber == null && target >= FALLBACK_BLOCKS) {
+            long older = target - FALLBACK_BLOCKS;
+            out.printf("      ⚠ 节点返回空：刚查到的最新固化块，在服务商的另一台后端节点上还没有（各节点高度略有差异）。"
+                    + "改取块 %,d%n", older);
+            maybeBlock = call(() -> client.getBlock(older), "getBlock");
+        }
         if (maybeBlock == null || maybeBlock.isEmpty()) {
-            out.println("      ✗ 没有取到这个块" + (maybeBlock != null ? "（节点返回空，可能块号超过了固化高度）" : ""));
-            return false;
+            out.println("      ✗ 没有取到块" + (maybeBlock != null ? "（节点返回空，可能块号超过了固化高度）" : ""));
+            return summary(false);
         }
         Block block = maybeBlock.get();
         Instant blockTime = Instant.ofEpochMilli(block.timestampMs());
+        out.printf("      块号: %,d%n", block.number());
         out.printf("      块哈希: %s%n", block.blockId());
         out.printf("      出块时间: %s UTC（距现在 %d 秒）%n", TIME_FMT.format(blockTime),
                 Duration.between(blockTime, Instant.now()).toSeconds());
@@ -108,30 +117,70 @@ public final class ProbeCommand {
 
         // ---- 3. 回执 ----
         out.println();
-        out.printf("[3/5] 取块 %,d 的全部回执（gettransactioninfobyblocknum）%n", target);
-        List<TransactionInfo> infos = timed(() -> client.getTransactionInfos(target), "getTransactionInfos");
+        out.printf("[3/6] 取块 %,d 的全部回执（gettransactioninfobyblocknum）%n", block.number());
+        List<TransactionInfo> infos = call(() -> client.getTransactionInfos(block.number()), "getTransactionInfos");
         if (infos == null) {
-            return false;
+            failures++;
+        } else {
+            out.printf("      回执数: %d%n", infos.size());
+            try {
+                BlockWithReceipts.of(block, infos);
+                out.println("      ✓ 回执和交易一一对应（数量相等，交易哈希全部对得上）");
+            } catch (NodeException e) {
+                failures++;
+                out.println("      ✗ 回执和交易对不上: " + e.getMessage());
+            }
+            describeReceipts(infos);
         }
-        out.printf("      回执数: %d%n", infos.size());
-        Set<String> txIds = new HashSet<>();
-        block.transactions().forEach(t -> txIds.add(t.txId()));
-        long matched = infos.stream().filter(i -> txIds.contains(i.txId())).count();
-        if (infos.size() == block.transactions().size() && matched == infos.size()) {
-            out.println("      ✓ 交易数 = 回执数，且每条回执都能对上块里的交易");
+
+        // ---- 4. 批量取块 ----
+        out.println();
+        long rangeEnd = block.number() + 1;
+        long rangeStart = Math.max(0, rangeEnd - 3);
+        out.printf("[4/6] 批量取块 [%,d, %,d)（getblockbylimitnext）%n", rangeStart, rangeEnd);
+        List<Block> range = call(() -> client.getBlocks(rangeStart, rangeEnd), "getBlocks");
+        if (range == null) {
+            failures++;
+        } else {
+            out.printf("      返回 %d 个块：%s%n", range.size(),
+                    range.stream().map(b -> String.valueOf(b.number())).toList());
+            boolean sameAsSingle = range.stream()
+                    .filter(b -> b.number() == block.number())
+                    .allMatch(b -> b.blockId().equals(block.blockId()));
+            if (!sameAsSingle) {
+                failures++;
+                out.println("      ✗ 批量接口和单块接口返回的块哈希不一致");
+            }
+            if (!checkParentLinks(range)) {
+                failures++;
+            }
+        }
+
+        // ---- 5. 内部交易 ----
+        out.println();
+        out.printf("[5/6] 扫描最近 %d 个固化块的回执，看有没有内部交易%n", scanBlocks);
+        checkInternalTransactions(block.number(), scanBlocks);
+
+        // ---- 6. 历史数据 ----
+        out.println();
+        out.printf("[6/6] 取一个 2018 年的老块 %,d，确认节点有完整历史%n", HISTORY_BLOCK);
+        Optional<Block> old = call(() -> client.getBlock(HISTORY_BLOCK), "getBlock");
+        if (old != null && old.isPresent()) {
+            out.printf("      ✓ 取到了，出块时间 %s UTC%n", TIME_FMT.format(Instant.ofEpochMilli(old.get().timestampMs())));
         } else {
             failures++;
-            out.printf("      ✗ 交易数 %d，回执数 %d，能对上的 %d —— 需要排查%n",
-                    block.transactions().size(), infos.size(), matched);
+            out.println("      ✗ 取不到老块：这个节点可能是只保留最近数据的 Lite 节点，不能用来回填历史。");
         }
+
+        return summary(failures == 0);
+    }
+
+    private void describeReceipts(List<TransactionInfo> infos) {
         long failed = infos.stream().filter(TransactionInfo::failed).count();
         out.printf("      失败的交易: %d 笔（失败交易也收手续费，但不产生转账）%n", failed);
-
         int trc20Transfers = 0;
         int usdtTransfers = 0;
         String sampleLine = null;
-        Map<String, Transaction> txById = new HashMap<>();
-        block.transactions().forEach(t -> txById.put(t.txId(), t));
         for (TransactionInfo info : infos) {
             for (TransactionInfo.Log logEntry : info.logs()) {
                 if (logEntry.topics().size() == 3 && TRANSFER_TOPIC.equals(logEntry.topics().get(0))) {
@@ -150,43 +199,17 @@ public final class ProbeCommand {
             out.println("      抽一笔 USDT 转账给你核对：");
             out.println(sampleLine);
         }
+    }
 
-        // ---- 4. 批量取块 ----
-        out.println();
-        long rangeEnd = Math.min(target, solidified) + 1;
-        long rangeStart = Math.max(0, rangeEnd - 3);
-        out.printf("[4/5] 批量取块 [%,d, %,d)（getblockbylimitnext）%n", rangeStart, rangeEnd);
-        List<Block> range = timed(() -> client.getBlocks(rangeStart, rangeEnd), "getBlocks");
-        if (range == null) {
-            failures++;
-        } else if (range.size() != rangeEnd - rangeStart) {
-            failures++;
-            out.printf("      ✗ 期望 %d 个块，实际 %d 个%n", rangeEnd - rangeStart, range.size());
-        } else {
-            out.printf("      返回 %d 个块：%s%n", range.size(),
-                    range.stream().map(b -> String.valueOf(b.number())).toList());
-            // 同一个块用两种接口取到的哈希必须一样
-            boolean sameAsSingle = range.stream()
-                    .filter(b -> b.number() == block.number())
-                    .allMatch(b -> b.blockId().equals(block.blockId()));
-            if (!sameAsSingle) {
-                failures++;
-                out.println("      ✗ 批量接口和单块接口返回的块哈希不一致");
-            }
-            if (!checkParentLinks(range)) {
-                failures++;
-            }
-        }
-
-        // ---- 5. 内部交易 ----
-        out.println();
-        out.printf("[5/5] 扫描最近 %d 个固化块的回执，看有没有内部交易%n", scanBlocks);
+    private void checkInternalTransactions(long fromBlock, int scanBlocks) {
         int internalCount = 0;
         int internalWithValue = 0;
         int scanned = 0;
-        for (long n = solidified; n > solidified - scanBlocks && n >= 0; n--) {
+        int attempted = 0;
+        for (long n = fromBlock; n > fromBlock - scanBlocks && n >= 0; n--) {
             long num = n;
-            List<TransactionInfo> list = timedQuiet(() -> client.getTransactionInfos(num));
+            attempted++;
+            List<TransactionInfo> list = call(() -> client.getTransactionInfos(num), null);
             if (list == null) {
                 continue;
             }
@@ -200,19 +223,26 @@ public final class ProbeCommand {
                 }
             }
         }
-        out.printf("      扫了 %d 个块，内部交易 %d 条，其中带金额的 %d 条%n", scanned, internalCount, internalWithValue);
-        if (internalCount == 0) {
-            out.println("      ⚠ 一条都没有：这个服务商的节点很可能没开启 vm.saveInternalTx，拿不到内部交易。");
+        out.printf("      成功扫了 %d/%d 个块，内部交易 %d 条，其中带金额的 %d 条%n",
+                scanned, attempted, internalCount, internalWithValue);
+        if (scanned < attempted) {
+            // 「没检查成」和「检查结果是没有」必须分开说，否则会误导判断
+            failures++;
+            out.printf("      ✗ 有 %d 个块的回执没取到，这一项不能下结论。%n", attempted - scanned);
+        } else if (internalCount == 0) {
+            out.println("      ⚠ 一条都没有。最可能的原因：这个服务商的节点没开启 vm.saveInternalTx，拿不到内部交易。");
             out.println("        影响：经智能合约转出的 TRX（如 DEX 兑换后打给用户的 TRX）会断链。等自建节点开启该开关后补上。");
+            out.println("        （这是已知限制，不算体检失败。阶段 1 会用真实数据再确认一次字段确实不存在。）");
         } else {
             out.println("      ✓ 服务商返回了内部交易");
         }
+    }
 
-        // ---- 总结 ----
+    private boolean summary(boolean ok) {
         out.println();
         out.printf("本次共发出 %d 次请求（含重试）。%n", client.requestCount());
-        out.println(failures == 0 ? "结论：✓ 全部检查通过" : "结论：✗ 有 " + failures + " 项检查没通过，见上面的 ✗");
-        return failures == 0;
+        out.println(ok ? "结论：✓ 全部检查通过" : "结论：✗ 有检查没通过，见上面的 ✗");
+        return ok;
     }
 
     private boolean checkParentLinks(List<Block> blocks) {
@@ -237,7 +267,7 @@ public final class ProbeCommand {
             return "        交易哈希: " + info.txId() + "\n"
                     + "        付款人:   " + from + "\n"
                     + "        收款人:   " + to + "\n"
-                    + "        金额:     " + amount.toPlainString() + " USDT（链上原始值 " + raw + "，精度 6 位）\n"
+                    + "        金额:     " + amount.stripTrailingZeros().toPlainString() + " USDT（链上原始值 " + raw + "，精度 6 位）\n"
                     + "        核对地址: https://tronscan.org/#/transaction/" + info.txId();
         } catch (RuntimeException e) {
             return "        （解码失败: " + e.getMessage() + "）";
@@ -252,23 +282,17 @@ public final class ProbeCommand {
         }
     }
 
-    private <T> T timed(Supplier<T> call, String name) {
+    /** 调用一次节点；失败时打印原因并返回 null。name 不为 null 时还打印耗时。 */
+    private <T> T call(Supplier<T> call, String name) {
         long start = System.nanoTime();
         try {
             T result = call.get();
-            out.printf("      （%s 耗时 %d ms）%n", name, (System.nanoTime() - start) / 1_000_000);
+            if (name != null) {
+                out.printf("      （%s 耗时 %d ms）%n", name, (System.nanoTime() - start) / 1_000_000);
+            }
             return result;
         } catch (NodeException | IllegalArgumentException e) {
-            out.println("      ✗ " + name + " 失败: " + e.getMessage());
-            return null;
-        }
-    }
-
-    private <T> T timedQuiet(Supplier<T> call) {
-        try {
-            return call.get();
-        } catch (NodeException e) {
-            out.println("      ✗ 失败: " + e.getMessage());
+            out.println("      ✗ " + (name == null ? "" : name + " ") + "失败: " + e.getMessage());
             return null;
         }
     }

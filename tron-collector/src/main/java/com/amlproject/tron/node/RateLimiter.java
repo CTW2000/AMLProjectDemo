@@ -28,6 +28,17 @@ final class RateLimiter {
         return slot - now;
     }
 
+    /**
+     * 被服务商限流后调用：从现在起 duration 内不发任何请求。所有线程共用同一个限速器，
+     * 所以会一起冷却，而不是各自继续往封禁期里撞。
+     */
+    synchronized void pauseFor(Duration duration) {
+        long until = System.nanoTime() + duration.toNanos();
+        if (until - nextFreeAt > 0) {
+            nextFreeAt = until;
+        }
+    }
+
     /** 等到允许发下一个请求为止。 */
     void acquire() throws InterruptedException {
         long waitNanos = reserve();

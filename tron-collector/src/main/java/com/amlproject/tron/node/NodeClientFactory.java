@@ -26,7 +26,8 @@ public final class NodeClientFactory {
                     Duration.ofMillis(config.getInt("node.http.connect-timeout-ms")),
                     Duration.ofMillis(config.getInt("node.http.request-timeout-ms")),
                     config.getInt("node.http.max-attempts"),
-                    config.getDouble("node.http.max-requests-per-second")));
+                    config.getDouble("node.http.max-requests-per-second"),
+                    Duration.ofMillis(config.getInt("node.http.rate-limit-cooldown-ms"))));
             default -> throw new IllegalStateException("不支持的 node.type: " + type + "（目前只支持 http）");
         };
     }
