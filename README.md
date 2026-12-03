@@ -51,6 +51,14 @@ java -jar target/tron-collector.jar ingest --count 20         # 取最新 20 个
 java -jar target/tron-collector.jar rollup                    # 重算已写全的天的日汇总
 ```
 
+持续同步（阶段 3）：一直跑，跟新块写库；空闲时按每日额度从新往旧补库里的缺口，每小时算日汇总。Ctrl-C 停。
+
+```bash
+java -jar target/tron-collector.jar sync --dry-run --max-minutes 10   # 先试：只取数、解析，不写库
+java -jar target/tron-collector.jar sync                              # 正式跑：补库里已有范围内的缺口
+java -jar target/tron-collector.jar sync --backfill-from 88000000     # 同时往回补到这个块
+```
+
 连 ClickHouse 的测试默认跳过（会打印一段提示）；写入纪律只有它们在测，改了 store 包就要设置环境变量跑一次
 （每个测试用随机库名，测完删掉）：
 `CLICKHOUSE_URL=http://localhost:8123 CLICKHOUSE_PASSWORD=<密码> mvn test`
