@@ -23,7 +23,7 @@ tron-collector/     第一层的采集程序（Java 21 + Maven）
 |---|---|---|
 | 0 | 工程骨架、取块接口、HTTP 节点实现、`probe` 体检命令 | 完成（ZAN 实测通过） |
 | 1 | 解析：TRX、TRC10、TRC20（USDT 等）、内部交易 → 统一转账记录；真实交易逐笔对照 Tronscan | 待你审阅 |
-| 2 | ClickHouse 建表与写入，保证每个块只写一次 | 未开始 |
+| 2 | ClickHouse 建表与写入，保证每个块只写一次；4 张关系表；日汇总重算 | 待你审阅 |
 | 3 | 实时追尾最新固化块 + 回填最近 N 天；限流、重试、断点续跑 | 未开始 |
 | 4 | 数据质量：块号连续性、USDT 余额对账、监控 | 未开始 |
 
@@ -40,6 +40,19 @@ mvn package                                                   # 编译 + 跑单�
 java -jar target/tron-collector.jar probe                     # 体检：连节点、取块、取回执
 java -jar target/tron-collector.jar parse                     # 解析最新固化块，打印转账统计和样例
 ```
+
+写进 ClickHouse（阶段 2）：先起一个 ClickHouse，再建表、入库、算日汇总。
+
+```bash
+docker run -d --name ch -p 8123:8123 -e CLICKHOUSE_PASSWORD=<密码> clickhouse/clickhouse-server:26.8
+# 在 config/local.properties 里填 clickhouse.password=<密码>
+java -jar target/tron-collector.jar schema                    # 建库建表（重复执行没有副作用）
+java -jar target/tron-collector.jar ingest --count 20         # 取最新 20 个固化块写进去（每块 2 次节点请求）
+java -jar target/tron-collector.jar rollup                    # 重算已写全的天的日汇总
+```
+
+连 ClickHouse 的测试默认跳过；设置环境变量后会跑（每个测试用随机库名，测完删掉）：
+`CLICKHOUSE_URL=http://localhost:8123 CLICKHOUSE_PASSWORD=<密码> mvn test`
 
 每个阶段做了什么、要懂的概念、怎么验证的、独立审查发现了什么，都整理在一份文档里：
 [AML 平台：阶段 0–1 汇总](https://claude.ai/artifact/RvyFhbWhUyQZzfuzw5vmnJ)（claude.ai 上的私有文档）。

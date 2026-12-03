@@ -3,7 +3,7 @@ package com.amlproject.tron.extract;
 import java.util.List;
 
 /**
- * 一个块解析后的全部结果：块信息、每笔交易的摘要、全部转账、统计。阶段 2 会把它原样写进 ClickHouse。
+ * 一个块解析后的全部结果：块信息、每笔交易的摘要、全部转账、4 类关系数据、统计。store.ClickHouseWriter 把它写进 ClickHouse。
  *
  * @param blockNumber  块号
  * @param blockHash    块哈希
@@ -11,6 +11,10 @@ import java.util.List;
  * @param blockTimeMs  出块时间（毫秒）
  * @param transactions 每笔交易的摘要，按块内顺序
  * @param transfers    全部成功的转账，按 (txIndex, 类型, logIndex) 排序
+ * @param delegations  成功的资源代理和收回，按块内顺序
+ * @param accountEvents 成功的账户激活（AccountCreateContract）和权限变更，按块内顺序
+ * @param blacklistEvents 真 USDT 合约发出的黑名单事件，按块内顺序
+ * @param unparsedLogs 没能解析、原样保存的日志（4 个 topic 的 Transfer、格式不对的 Transfer 或黑名单事件），按块内顺序
  * @param internalTxRecorded 数据源在这个块有没有记录内部交易。false 时「没有内部转账」不代表链上真的没有
  *                     （数据源这段历史没开 vm.saveInternalTx），阶段 2 写进 blocks 表，查询时据此区分
  * @param stats        统计
@@ -22,11 +26,19 @@ public record BlockExtraction(
         long blockTimeMs,
         List<TxSummary> transactions,
         List<Transfer> transfers,
+        List<ResourceDelegation> delegations,
+        List<AccountEvent> accountEvents,
+        List<BlacklistEvent> blacklistEvents,
+        List<UnparsedLog> unparsedLogs,
         boolean internalTxRecorded,
         ExtractionStats stats) {
 
     public BlockExtraction {
         transactions = List.copyOf(transactions);
         transfers = List.copyOf(transfers);
+        delegations = List.copyOf(delegations);
+        accountEvents = List.copyOf(accountEvents);
+        blacklistEvents = List.copyOf(blacklistEvents);
+        unparsedLogs = List.copyOf(unparsedLogs);
     }
 }

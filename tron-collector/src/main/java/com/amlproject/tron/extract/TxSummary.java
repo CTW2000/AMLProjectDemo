@@ -17,6 +17,8 @@ package com.amlproject.tron.extract;
  * @param energyFeeSun     为能量烧掉的 TRX，单位 sun
  * @param netUsage         消耗的带宽
  * @param netFeeSun        为带宽烧掉的 TRX，单位 sun
+ * @param rawParams        节点给的原始参数（JSON 文本）。只有「会动钱、但还没解析成转账」的类型才有
+ *                         （{@link BlockExtractor#UNPARSED_TYPES_THAT_MOVE_VALUE}，方案 A），其余为 null
  */
 public record TxSummary(
         long blockNumber,
@@ -32,5 +34,6 @@ public record TxSummary(
         long energyUsageTotal,
         long energyFeeSun,
         long netUsage,
-        long netFeeSun) {
+        long netFeeSun,
+        String rawParams) {
 }

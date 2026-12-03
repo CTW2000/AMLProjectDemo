@@ -17,7 +17,7 @@ package com.amlproject.tron.node.model.contract;
  */
 public sealed interface Contract permits TransferContract, TransferAssetContract, TriggerSmartContract,
         CreateSmartContract, DelegateResourceContract, UnDelegateResourceContract, AccountCreateContract,
-        FreezeBalanceV2Contract, UnfreezeBalanceV2Contract, OtherContract {
+        FreezeBalanceV2Contract, UnfreezeBalanceV2Contract, AccountPermissionUpdateContract, OtherContract {
 
     /** 交易类型名，如 TransferContract。 */
     String type();

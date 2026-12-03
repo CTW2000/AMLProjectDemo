@@ -32,7 +32,11 @@ public final class AppConfig {
             "TRON_FULL_NODE_URL", "node.http.full-node-url",
             "TRON_SOLIDITY_NODE_URL", "node.http.solidity-node-url",
             "TRON_NODE_TYPE", "node.type",
-            "TRON_FINALITY", "node.http.finality");
+            "TRON_FINALITY", "node.http.finality",
+            "CLICKHOUSE_URL", "clickhouse.url",
+            "CLICKHOUSE_USER", "clickhouse.user",
+            "CLICKHOUSE_PASSWORD", "clickhouse.password",
+            "CLICKHOUSE_DATABASE", "clickhouse.database");
 
     private final Properties props;
     private final String localFileStatus;

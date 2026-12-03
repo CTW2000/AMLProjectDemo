@@ -7,6 +7,7 @@ import com.amlproject.tron.node.model.TransactionInfo.CallValue;
 import com.amlproject.tron.node.model.TransactionInfo.InternalTransaction;
 import com.amlproject.tron.node.model.TransactionInfo.Log;
 import com.amlproject.tron.node.model.contract.AccountCreateContract;
+import com.amlproject.tron.node.model.contract.AccountPermissionUpdateContract;
 import com.amlproject.tron.node.model.contract.Contract;
 import com.amlproject.tron.node.model.contract.CreateSmartContract;
 import com.amlproject.tron.node.model.contract.DelegateResourceContract;
@@ -123,8 +124,28 @@ public final class HttpJsonParser {
                     resource(v));
             case "UnfreezeBalanceV2Contract" -> new UnfreezeBalanceV2Contract(owner,
                     v.path("unfreeze_balance").asLong(0), resource(v));
-            default -> new OtherContract(type, owner);
+            case "AccountPermissionUpdateContract" -> new AccountPermissionUpdateContract(owner,
+                    v.has("owner") ? permission(v.get("owner")) : null, permissions(v.path("actives")), v.toString());
+            default -> new OtherContract(type, owner, v.isMissingNode() ? null : v.toString());
         };
+    }
+
+    /** 一组权限：{"permission_name","threshold","keys":[{"address","weight"}]}；缺省的数字按 0。 */
+    private static AccountPermissionUpdateContract.Permission permission(JsonNode p) {
+        List<AccountPermissionUpdateContract.Key> keys = new ArrayList<>();
+        for (JsonNode k : p.path("keys")) {
+            keys.add(new AccountPermissionUpdateContract.Key(text(k, "address"), k.path("weight").asLong(0)));
+        }
+        return new AccountPermissionUpdateContract.Permission(text(p, "permission_name"),
+                p.path("threshold").asLong(0), keys);
+    }
+
+    private static List<AccountPermissionUpdateContract.Permission> permissions(JsonNode array) {
+        List<AccountPermissionUpdateContract.Permission> list = new ArrayList<>();
+        for (JsonNode p : array) {
+            list.add(permission(p));
+        }
+        return list;
     }
 
     private static String resource(JsonNode v) {

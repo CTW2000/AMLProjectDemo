@@ -29,3 +29,9 @@ node.http.api-key=
 # ---- 以后切换到自建节点时 ----
 # node.http.full-node-url=http://10.0.0.10:8090
 # node.http.solidity-node-url=http://10.0.0.10:8091
+
+# ---- ClickHouse（阶段 2）----
+# 本机用 Docker 起的 ClickHouse 一般是这样（密码就是 docker run 时 CLICKHOUSE_PASSWORD 设的值）：
+# clickhouse.url=http://localhost:8123
+# clickhouse.user=default
+# clickhouse.password=<你的密码>

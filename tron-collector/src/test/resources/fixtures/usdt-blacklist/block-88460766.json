@@ -1,0 +1,46 @@
+{
+ "blockID": "000000000545cdde3706b04d3cfda2496a68983a626c3481fffd63070991dfb3",
+ "block_header": {
+  "raw_data": {
+   "timestamp": 1796056656000,
+   "txTrieRoot": "68d27100042576bd4ba473b5de29a2a1fab5a13fbd503828408e341497b71b3a",
+   "parentHash": "000000000545cdddacfe60fc483e64edbacd6bb68acb96fc0673704bef278988",
+   "number": 88460766,
+   "witness_address": "4114f2c09d3de3fe82a71960da65d4935a30b24e1f",
+   "version": 39
+  }
+ },
+ "transactions": [
+  {
+   "raw_data": {
+    "ref_block_bytes": "cdca",
+    "ref_block_hash": "2fddbedfa357300a",
+    "expiration": 1796056710000,
+    "contract": [
+     {
+      "parameter": {
+       "value": {
+        "owner_address": "41a89ae0805bbc6b0d7912d7103f216f3f2ff04f97",
+        "contract_address": "410fa695d6b065707cb4e0ef73b751c93347682bf2",
+        "data": "c01a8c840000000000000000000000000000000000000000000000000000000000002f7f"
+       },
+       "type_url": "type.googleapis.com/protocol.TriggerSmartContract"
+      },
+      "type": "TriggerSmartContract"
+     }
+    ],
+    "timestamp": 1796056651212,
+    "fee_limit": 1000000000
+   },
+   "signature": [
+    "1d60430b6e8f35378ddae3ce289215d693100924f1fa300d4e1e65ba8a024fa80999148642da0aee42d8e59a7837a7e23275691233f9a2140e1458235e170f8101"
+   ],
+   "ret": [
+    {
+     "contractRet": "SUCCESS"
+    }
+   ],
+   "txID": "e401385209ffa622b54abca7e1f2e9e1565353ad90fad7e3fba4f91896749052"
+  }
+ ]
+}

@@ -10,6 +10,7 @@ import com.amlproject.tron.node.model.TransactionInfo.CallValue;
 import com.amlproject.tron.node.model.TransactionInfo.InternalTransaction;
 import com.amlproject.tron.node.model.TransactionInfo.Log;
 import com.amlproject.tron.node.model.contract.AccountCreateContract;
+import com.amlproject.tron.node.model.contract.AccountPermissionUpdateContract;
 import com.amlproject.tron.node.model.contract.Contract;
 import com.amlproject.tron.node.model.contract.CreateSmartContract;
 import com.amlproject.tron.node.model.contract.DelegateResourceContract;
@@ -25,7 +26,9 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.EnumMap;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -42,6 +45,10 @@ import java.util.TreeMap;
  *   <li><b>内部交易：</b>合约执行中转出的 TRX/TRC10，只认 note 为 call、create、suicide 的（真正的转账），
  *       跳过被回滚的（rejected）和金额为 0 的（只是调用，没转钱）。质押、代理等资源操作也会以内部交易的形式出现
  *       （节点开了 vm.saveFeaturedInternalTx 时），它们的金额不是转账，只计数。</li>
+ *   <li><b>关系数据</b>（也只来自成功的交易）：资源代理和收回、账户激活（AccountCreateContract）和权限变更、
+ *       真 USDT 合约发出的黑名单事件。</li>
+ *   <li><b>没解析的日志原样保存：</b>4 个 topic 的 Transfer（一般是 NFT）、格式不对的 Transfer 或黑名单事件，
+ *       进 {@link UnparsedLog}，以后能重新解析。</li>
  * </ol>
  *
  * <p>解析不了的东西不丢、不猜，记进 {@link ExtractionStats}。数据本身自相矛盾时（如 TRX 转账没有收款人）直接抛异常，
@@ -70,7 +77,19 @@ public final class BlockExtractor {
      */
     public static final Set<String> UNPARSED_TYPES_THAT_MOVE_VALUE = Set.of("ParticipateAssetIssueContract",
             "ExchangeCreateContract", "ExchangeInjectContract", "ExchangeWithdrawContract",
-            "ExchangeTransactionContract", "MarketSellAssetContract", "ShieldedTransferContract");
+            "ExchangeTransactionContract", "MarketSellAssetContract", "MarketCancelOrderContract",
+            "ShieldedTransferContract");
+
+    /**
+     * USDT 合约的黑名单事件签名（Keccak-256）→ 种类。TRON 上的 USDT 把地址声明成 indexed（和以太坊版不同），
+     * 所以地址在 topics[1]，DestroyedBlackFunds 被销毁的余额在 data（2026-12-03 用 6 笔真实交易核对过）：
+     * AddedBlackList(address indexed _user)、RemovedBlackList(address indexed _user)、
+     * DestroyedBlackFunds(address indexed _blackListedUser, uint256 _balance)。
+     */
+    static final Map<String, BlacklistEvent.Kind> BLACKLIST_TOPICS = Map.of(
+            "42e160154868087d6bfdc0ca23d96a1c1cfa32f1b72ba9ba27b69b98a0d819dc", BlacklistEvent.Kind.ADDED,
+            "d7e9ec6e6ecd65492dce6bf513cd6867560d49544421d0783ddf06e76c24470c", BlacklistEvent.Kind.REMOVED,
+            "61e6e66b0d6339b2980aecc6ccc0039736791f0ccde9ed512e789a7fbdd698c6", BlacklistEvent.Kind.DESTROYED);
 
     private static final Comparator<Transfer> ORDER = Comparator.comparingInt(Transfer::txIndex)
             .thenComparing(Transfer::type)
@@ -95,6 +114,7 @@ public final class BlockExtractor {
 
         List<TxSummary> summaries = new ArrayList<>(txs.size());
         List<Transfer> transfers = new ArrayList<>();
+        Relations rel = new Relations();
         Map<String, Integer> unparsed = new TreeMap<>();
         int failed = 0;
         int[] logProblems = new int[2]; // [0] NFT 转账，[1] 格式不对
@@ -114,8 +134,9 @@ public final class BlockExtractor {
                 continue;
             }
             mainTransfers(ctx, tx.contract(), info, transfers);
-            trc20Transfers(ctx, info.logs(), transfers, logProblems);
+            logs(ctx, info.logs(), transfers, rel, logProblems);
             internalTransfers(ctx, info.internalTransactions(), transfers, nonTransferInternals);
+            relations(ctx, tx.contract(), rel);
         }
 
         transfers.sort(ORDER);
@@ -127,8 +148,17 @@ public final class BlockExtractor {
             byType.merge(t.type(), 1, Integer::sum);
         }
         return new BlockExtraction(block.number(), block.blockId(), block.parentHash(), block.timestampMs(),
-                summaries, transfers, coverage.hasInternalTx(block.number()),
+                summaries, transfers, rel.delegations, rel.accountEvents, rel.blacklistEvents, rel.unparsedLogs,
+                coverage.hasInternalTx(block.number()),
                 new ExtractionStats(byType, failed, logProblems[0], logProblems[1], unparsed, nonTransferInternals));
+    }
+
+    /** 一个块里除转账以外的结构化数据，按块内顺序收集。 */
+    private static final class Relations {
+        final List<ResourceDelegation> delegations = new ArrayList<>();
+        final List<AccountEvent> accountEvents = new ArrayList<>();
+        final List<BlacklistEvent> blacklistEvents = new ArrayList<>();
+        final List<UnparsedLog> unparsedLogs = new ArrayList<>();
     }
 
     /** 一笔交易的定位信息，生成转账时每条都要带上。 */
@@ -173,8 +203,53 @@ public final class BlockExtractor {
             case AccountCreateContract c -> { }
             case FreezeBalanceV2Contract c -> { }
             case UnfreezeBalanceV2Contract c -> { }
+            case AccountPermissionUpdateContract c -> { }
             case OtherContract c -> { }
         }
+    }
+
+    /** 资源代理、激活、改权限：交易本体里就有，不用看回执。 */
+    private static void relations(Ctx ctx, Contract contract, Relations out) {
+        switch (contract) {
+            case DelegateResourceContract c -> out.delegations.add(new ResourceDelegation(ctx.blockNumber(),
+                    ctx.blockTimeMs(), ctx.txHash(), ctx.txIndex(), true, required(c.ownerAddress(), "出借方", ctx),
+                    required(c.receiverAddress(), "借用方", ctx), c.resource(), nonNegative(c.balance(), ctx),
+                    c.lock(), nonNegative(c.lockPeriod(), ctx)));
+            case UnDelegateResourceContract c -> out.delegations.add(new ResourceDelegation(ctx.blockNumber(),
+                    ctx.blockTimeMs(), ctx.txHash(), ctx.txIndex(), false, required(c.ownerAddress(), "出借方", ctx),
+                    required(c.receiverAddress(), "借用方", ctx), c.resource(), nonNegative(c.balance(), ctx),
+                    false, 0));
+            case AccountCreateContract c -> out.accountEvents.add(new AccountEvent(ctx.blockNumber(),
+                    ctx.blockTimeMs(), ctx.txHash(), ctx.txIndex(), AccountEvent.Kind.CREATE,
+                    required(c.accountAddress(), "被激活", ctx), required(c.ownerAddress(), "激活者", ctx),
+                    List.of(), List.of(), null));
+            case AccountPermissionUpdateContract c -> {
+                String owner = required(c.ownerAddress(), "改权限的账户", ctx);
+                List<String> ownerKeys = c.owner() == null ? List.of() : keys(List.of(c.owner()), ctx);
+                out.accountEvents.add(new AccountEvent(ctx.blockNumber(), ctx.blockTimeMs(), ctx.txHash(),
+                        ctx.txIndex(), AccountEvent.Kind.PERMISSION_UPDATE, owner, owner, ownerKeys,
+                        keys(c.actives(), ctx), c.rawParameter()));
+            }
+            default -> { }
+        }
+    }
+
+    /** 一组权限里所有签名地址（Base58），去重、保持顺序。 */
+    private static List<String> keys(List<AccountPermissionUpdateContract.Permission> permissions, Ctx ctx) {
+        Set<String> out = new LinkedHashSet<>();
+        for (AccountPermissionUpdateContract.Permission p : permissions) {
+            for (AccountPermissionUpdateContract.Key k : p.keys()) {
+                out.add(required(k.address(), "权限里的签名", ctx));
+            }
+        }
+        return List.copyOf(out);
+    }
+
+    private static long nonNegative(long value, Ctx ctx) {
+        if (value < 0) {
+            throw new IllegalStateException(ctx.where() + "：数量是负数: " + value);
+        }
+        return value;
     }
 
     private static void callValueTransfers(Ctx ctx, String caller, String contract, long callValue,
@@ -219,46 +294,86 @@ public final class BlockExtractor {
         return assetId;
     }
 
-    private static void trc20Transfers(Ctx ctx, List<Log> logs, List<Transfer> out, int[] problems) {
+    /** 回执日志：TRC20 Transfer 事件 → 转账；真 USDT 合约的黑名单事件 → 黑名单表；其余日志不关心。 */
+    private static void logs(Ctx ctx, List<Log> logs, List<Transfer> transfers, Relations rel, int[] problems) {
         for (int i = 0; i < logs.size(); i++) {
             Log log = logs.get(i);
             List<String> topics = log.topics();
-            if (topics.isEmpty() || !TRANSFER_TOPIC.equalsIgnoreCase(strip0x(topics.get(0)))) {
+            if (topics.isEmpty()) {
                 continue;
             }
-            String data = strip0x(log.data() == null ? "" : log.data());
-            try {
-                String from;
-                String to;
-                String value;
-                if (topics.size() == 3 && data.length() == 64) {
-                    // 标准写法：from、to 带 indexed，放在 topics 里；金额放在 data
-                    from = TronAddress.fromTopic(topics.get(1));
-                    to = TronAddress.fromTopic(topics.get(2));
-                    value = data;
-                } else if (topics.size() == 1 && data.length() == 192) {
-                    // 少数老代币三个参数都没加 indexed，全部挤在 data 里
-                    from = TronAddress.fromTopic(data.substring(0, 64));
-                    to = TronAddress.fromTopic(data.substring(64, 128));
-                    value = data.substring(128);
-                } else if (topics.size() == 4) {
-                    // TRC721（NFT）的 Transfer：第 3 个 indexed 参数是 tokenId，不是金额
-                    problems[0]++;
-                    continue;
-                } else {
-                    problems[1]++;
-                    continue;
-                }
-                if (log.address() == null) {
-                    problems[1]++;
-                    continue;
-                }
-                String token = TronAddress.hexToBase58(log.address());
-                out.add(ctx.transfer(i, TransferType.TRC20, token, from, to, new BigInteger(value, 16)));
-            } catch (IllegalArgumentException e) {
-                problems[1]++;
+            String topic0 = strip0x(topics.get(0)).toLowerCase(Locale.ROOT);
+            if (TRANSFER_TOPIC.equals(topic0)) {
+                trc20Transfer(ctx, i, log, transfers, rel, problems);
+            } else if (BLACKLIST_TOPICS.containsKey(topic0) && KnownTokens.USDT.equals(lenientBase58(log.address()))) {
+                blacklistEvent(ctx, i, log, BLACKLIST_TOPICS.get(topic0), rel);
             }
         }
+    }
+
+    private static void trc20Transfer(Ctx ctx, int i, Log log, List<Transfer> out, Relations rel, int[] problems) {
+        List<String> topics = log.topics();
+        String data = strip0x(log.data() == null ? "" : log.data());
+        try {
+            String from;
+            String to;
+            String value;
+            if (topics.size() == 3 && data.length() == 64) {
+                // 标准写法：from、to 带 indexed，放在 topics 里；金额放在 data
+                from = TronAddress.fromTopic(topics.get(1));
+                to = TronAddress.fromTopic(topics.get(2));
+                value = data;
+            } else if (topics.size() == 1 && data.length() == 192) {
+                // 少数老代币三个参数都没加 indexed，全部挤在 data 里
+                from = TronAddress.fromTopic(data.substring(0, 64));
+                to = TronAddress.fromTopic(data.substring(64, 128));
+                value = data.substring(128);
+            } else if (topics.size() == 4) {
+                // 一般是 TRC721（NFT）的 Transfer：第 3 个 indexed 参数是 tokenId，不是金额。原样存，不猜
+                problems[0]++;
+                rel.unparsedLogs.add(unparsed(ctx, i, log, UnparsedLog.Reason.TRANSFER_4_TOPICS));
+                return;
+            } else {
+                problems[1]++;
+                rel.unparsedLogs.add(unparsed(ctx, i, log, UnparsedLog.Reason.TRANSFER_MALFORMED));
+                return;
+            }
+            if (log.address() == null) {
+                problems[1]++;
+                rel.unparsedLogs.add(unparsed(ctx, i, log, UnparsedLog.Reason.TRANSFER_MALFORMED));
+                return;
+            }
+            String token = TronAddress.hexToBase58(log.address());
+            out.add(ctx.transfer(i, TransferType.TRC20, token, from, to, new BigInteger(value, 16)));
+        } catch (IllegalArgumentException e) {
+            problems[1]++;
+            rel.unparsedLogs.add(unparsed(ctx, i, log, UnparsedLog.Reason.TRANSFER_MALFORMED));
+        }
+    }
+
+    /**
+     * USDT 黑名单事件：地址是 indexed 参数，在 topics[1]；DestroyedBlackFunds 的 data 是被销毁的余额（32 字节），
+     * 另两种没有 data。格式和这个不一样（比如以太坊版那种地址放在 data 里的写法）就原样存，不猜。
+     */
+    private static void blacklistEvent(Ctx ctx, int i, Log log, BlacklistEvent.Kind kind, Relations rel) {
+        String data = strip0x(log.data() == null ? "" : log.data());
+        int expectedData = kind == BlacklistEvent.Kind.DESTROYED ? 64 : 0;
+        try {
+            if (log.topics().size() != 2 || data.length() != expectedData) {
+                throw new IllegalArgumentException("格式不对");
+            }
+            String address = TronAddress.fromTopic(log.topics().get(1));
+            BigInteger amount = kind == BlacklistEvent.Kind.DESTROYED ? new BigInteger(data, 16) : BigInteger.ZERO;
+            rel.blacklistEvents.add(new BlacklistEvent(ctx.blockNumber(), ctx.blockTimeMs(), ctx.txHash(),
+                    ctx.txIndex(), i, kind, address, amount));
+        } catch (IllegalArgumentException e) {
+            rel.unparsedLogs.add(unparsed(ctx, i, log, UnparsedLog.Reason.BLACKLIST_MALFORMED));
+        }
+    }
+
+    private static UnparsedLog unparsed(Ctx ctx, int i, Log log, UnparsedLog.Reason reason) {
+        return new UnparsedLog(ctx.blockNumber(), ctx.blockTimeMs(), ctx.txHash(), ctx.txIndex(), i, reason,
+                lenientBase58(log.address()), log.topics(), log.data() == null ? "" : log.data());
     }
 
     /**
@@ -320,12 +435,15 @@ public final class BlockExtractor {
             case AccountCreateContract t -> t.accountAddress();
             case FreezeBalanceV2Contract t -> null;
             case UnfreezeBalanceV2Contract t -> null;
+            case AccountPermissionUpdateContract t -> null;
             case OtherContract t -> null;
         };
+        String rawParams = c instanceof OtherContract o && UNPARSED_TYPES_THAT_MOVE_VALUE.contains(o.type())
+                ? o.rawParameter() : null;
         TransactionInfo.Resources r = info.resources();
         return new TxSummary(ctx.blockNumber(), ctx.blockTimeMs(), ctx.txHash(), ctx.txIndex(), c.type(),
                 lenientBase58(c.ownerAddress()), lenientBase58(target), success, tx.contractRet(),
-                info.feeSun(), r.energyUsageTotal(), r.energyFeeSun(), r.netUsage(), r.netFeeSun());
+                info.feeSun(), r.energyUsageTotal(), r.energyFeeSun(), r.netUsage(), r.netFeeSun(), rawParams);
     }
 
     /** 转账里的地址必须存在且合法，否则这条数据有问题，宁可让整块失败重试，也不写残缺数据。 */

@@ -9,6 +9,13 @@ import com.amlproject.tron.node.NodeClientFactory;
 import com.amlproject.tron.node.TronNodeClient;
 import com.amlproject.tron.probe.CoverageCommand;
 import com.amlproject.tron.probe.ProbeCommand;
+import com.amlproject.tron.store.ClickHouseClient;
+import com.amlproject.tron.store.ClickHouseWriter;
+import com.amlproject.tron.store.DailyRollup;
+import com.amlproject.tron.store.IngestCommand;
+import com.amlproject.tron.store.RollupCommand;
+import com.amlproject.tron.store.Schema;
+import com.amlproject.tron.store.StoreConfig;
 
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -24,6 +31,9 @@ import java.nio.charset.StandardCharsets;
  *   java -jar target/tron-collector.jar parse --block N --count 5 --show 3
  *   java -jar target/tron-collector.jar capture --scan 20      抓真实交易样例 + Tronscan 对照数据，存进测试目录
  *   java -jar target/tron-collector.jar coverage               实测数据源的回执、内部交易从哪个块开始有
+ *   java -jar target/tron-collector.jar schema                 在 ClickHouse 里建库建表
+ *   java -jar target/tron-collector.jar ingest --count 20      取最新 20 个固化块，解析后写进 ClickHouse
+ *   java -jar target/tron-collector.jar rollup                 重算已写全的天的日汇总
  * </pre>
  */
 public final class App {
@@ -43,6 +53,9 @@ public final class App {
                 case "parse" -> runParse(args, out);
                 case "capture" -> runCapture(args, out);
                 case "coverage" -> runCoverage(args, out);
+                case "schema" -> runSchema(args, out);
+                case "ingest" -> runIngest(args, out);
+                case "rollup" -> runRollup(args, out);
                 default -> {
                     out.println("未知命令: " + args[0]);
                     printUsage(out);
@@ -50,6 +63,9 @@ public final class App {
                 }
             };
             System.exit(code);
+        } catch (com.amlproject.tron.store.ClickHouseException e) {
+            out.println("错误: " + e.getMessage());
+            System.exit(1);
         } catch (IllegalArgumentException | IllegalStateException e) {
             out.println("错误: " + e.getMessage());
             System.exit(2);
@@ -184,6 +200,84 @@ public final class App {
         }
     }
 
+    private static int runSchema(String[] args, PrintStream out) {
+        if (args.length > 1) {
+            throw new IllegalArgumentException("schema 不需要参数");
+        }
+        AppConfig config = AppConfig.load();
+        out.println("配置: " + config.localFileStatus());
+        try (ClickHouseClient ch = new ClickHouseClient(StoreConfig.clickHouse(config))) {
+            out.println("ClickHouse: " + ch.describe());
+            int n = Schema.apply(ch);
+            out.println("✓ 执行了 " + n + " 条建库建表语句（已存在的不会动）");
+            return 0;
+        }
+    }
+
+    private static int runIngest(String[] args, PrintStream out) throws InterruptedException {
+        Long block = null;
+        int count = 1;
+        int batch = 20;
+        boolean reingest = false;
+        for (int i = 1; i < args.length; i++) {
+            switch (args[i]) {
+                case "--block" -> block = parseLong(args, ++i, "--block");
+                case "--count" -> count = (int) parseLong(args, ++i, "--count");
+                case "--batch" -> batch = (int) parseLong(args, ++i, "--batch");
+                case "--reingest" -> reingest = true;
+                default -> throw new IllegalArgumentException("ingest 不认识的参数: " + args[i]);
+            }
+        }
+        if (count < 1 || count > 10_000) {
+            throw new IllegalArgumentException("--count 取值 1–10000（每个块要 2 次请求）");
+        }
+        if (batch < 1 || batch > 100) {
+            throw new IllegalArgumentException("--batch 取值 1–100");
+        }
+        AppConfig config = AppConfig.load();
+        out.println("配置: " + config.localFileStatus());
+        try (ClickHouseClient ch = new ClickHouseClient(StoreConfig.clickHouse(config));
+             TronNodeClient client = NodeClientFactory.create(config)) {
+            out.println("ClickHouse: " + ch.describe());
+            if (!Schema.exists(ch)) {
+                out.println("✗ 库 " + ch.database() + " 里还没有表，请先运行 schema 命令");
+                return 1;
+            }
+            ClickHouseWriter writer = new ClickHouseWriter(ch, StoreConfig.sourceName(config));
+            return new IngestCommand(client, writer, out).run(block, count, batch, reingest) ? 0 : 1;
+        }
+    }
+
+    private static int runRollup(String[] args, PrintStream out) {
+        java.time.LocalDate day = null;
+        int maxDays = 31;
+        for (int i = 1; i < args.length; i++) {
+            switch (args[i]) {
+                case "--day" -> {
+                    if (++i >= args.length) {
+                        throw new IllegalArgumentException("--day 后面要跟日期，如 2026-12-01");
+                    }
+                    try {
+                        day = java.time.LocalDate.parse(args[i]);
+                    } catch (java.time.format.DateTimeParseException e) {
+                        throw new IllegalArgumentException("--day 的格式是 2026-12-01，实际是: " + args[i]);
+                    }
+                }
+                case "--max-days" -> maxDays = (int) parseLong(args, ++i, "--max-days");
+                default -> throw new IllegalArgumentException("rollup 不认识的参数: " + args[i]);
+            }
+        }
+        if (maxDays < 1) {
+            throw new IllegalArgumentException("--max-days 至少为 1");
+        }
+        AppConfig config = AppConfig.load();
+        out.println("配置: " + config.localFileStatus());
+        try (ClickHouseClient ch = new ClickHouseClient(StoreConfig.clickHouse(config))) {
+            out.println("ClickHouse: " + ch.describe());
+            return new RollupCommand(new DailyRollup(ch), out).run(day, maxDays) ? 0 : 1;
+        }
+    }
+
     private static long parseLong(String[] args, int i, String name) {
         if (i >= args.length) {
             throw new IllegalArgumentException(name + " 后面要跟一个数字");
@@ -225,8 +319,18 @@ public final class App {
                     --to <块号>      范围终点（默认最新固化块）
                     --points <数量>  先等距抽查几个位置（默认 20），再在「从没有到有」的两点之间二分
 
+                  schema             在 ClickHouse 里建库建表（已存在的不会动）
+                  ingest             取块、解析、写进 ClickHouse。已入库的块会跳过，可以放心重跑
+                    --block <块号>   最后一个块（默认最新固化块）
+                    --count <数量>   一共多少个块（默认 1，最多 10000，每个块 2 次请求）
+                    --batch <数量>   每批几个块一起写（默认 20）
+                    --reingest       先撤销这些块已有的入库再重写（换数据源后整段重灌用）
+                  rollup             重算日汇总 address_daily（只算块已全部入库的天，按 UTC 划分）
+                    --day <日期>     只算这一天，如 2026-12-01
+                    --max-days <数量> 不指定 --day 时，一次最多算几天（默认 31）
+
                 配置: 默认值见 src/main/resources/application.properties，
-                      API Key 写在 config/local.properties（从 config/local.properties.example 复制）
+                      API Key、ClickHouse 密码写在 config/local.properties（从 config/local.properties.example 复制）
                 """);
     }
 }

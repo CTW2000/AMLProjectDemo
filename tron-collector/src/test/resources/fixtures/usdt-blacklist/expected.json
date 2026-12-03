@@ -1,0 +1,48 @@
+{
+ "source": "TronGrid 公共接口（不带 Key），2026-12-03 在 Mac 上抓取。每个块只留含黑名单事件的那一笔交易。",
+ "answers_from": "TronGrid /v1/contracts/TR7NHq.../events 解码后的结果，和我们的解析代码无关",
+ "events": [
+  {
+   "tx": "f64cd4636299b5830bc71a4dc3e291d4094aec5b56593fb946605689929cc42a",
+   "block": 88518158,
+   "event": "AddedBlackList",
+   "address_hex": "e5f9763c0edcb207df69a4e2a2689d7204f0c11d",
+   "amount": "0"
+  },
+  {
+   "tx": "dfdb66a2765c063273182234d31c32346bd5f55424c6f4de5439eb95f274cf7c",
+   "block": 88518122,
+   "event": "AddedBlackList",
+   "address_hex": "1bd062eca4ea0ee61a86e174ec9ff69e99f2ca67",
+   "amount": "0"
+  },
+  {
+   "tx": "18a1d1609e22eab743937ca6b362233c92024b2f0b90a5d8d895de52f937662d",
+   "block": 88530133,
+   "event": "RemovedBlackList",
+   "address_hex": "0b7fc6db8c1db156e81a782bead8c9a809bb328b",
+   "amount": "0"
+  },
+  {
+   "tx": "98657ab91c077e12ff71fd964efc454891e4905821d0286e1983cab33f73d2af",
+   "block": 88488492,
+   "event": "RemovedBlackList",
+   "address_hex": "2d660a7ae7b0a977ea4d4d03443ff34d5d53a4df",
+   "amount": "0"
+  },
+  {
+   "tx": "29171a1bbc58d8a887b3a13743ede78f28a00d1898b01e372f81dd6e82827482",
+   "block": 88460767,
+   "event": "DestroyedBlackFunds",
+   "address_hex": "97e1086b6cd7c610b3954ffec1b770ca808b2801",
+   "amount": "1910000000"
+  },
+  {
+   "tx": "e401385209ffa622b54abca7e1f2e9e1565353ad90fad7e3fba4f91896749052",
+   "block": 88460766,
+   "event": "DestroyedBlackFunds",
+   "address_hex": "7d6c02ddf9c1f44095c3efef158b8830c91155f1",
+   "amount": "19481470513"
+  }
+ ]
+}
