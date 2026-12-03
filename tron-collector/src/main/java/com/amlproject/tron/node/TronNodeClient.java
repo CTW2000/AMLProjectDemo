@@ -11,7 +11,7 @@ import java.util.Optional;
  *
  * <p>采集程序的其他部分只依赖这个接口，不关心数据来自哪里：
  * <ul>
- *   <li>现在：{@link HttpTronNodeClient} 调用第三方服务商（TronGrid）的 HTTP 接口</li>
+ *   <li>现在：{@link HttpTronNodeClient} 调用第三方服务商（目前用 ZAN）的 HTTP 接口</li>
  *   <li>以后：同一个 HTTP 实现改配置指向自建节点；或新增一个 gRPC 实现</li>
  * </ul>
  * 切换数据源只改配置，不改解析、入库等上层代码。

@@ -23,6 +23,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 
 /**
  * 通过 java-tron 官方 HTTP 接口取数据。TronGrid 等服务商和自建节点都提供这套接口，
@@ -38,15 +39,17 @@ import java.util.concurrent.atomic.AtomicLong;
  * </ul>
  * /walletsolidity/ 开头的接口只返回固化数据，这是「只入库固化块」原则在取数这一步的保证。
  *
- * <p>有的服务商（如 ZAN）只提供 /wallet/* 接口。这时用 {@link Finality#CONFIRMATIONS} 模式：
+ * <p>有的服务商只提供 /wallet/* 接口（ZAN 的文档只列了 /wallet/*，实测 /walletsolidity/* 也能用）。这时用 {@link Finality#CONFIRMATIONS} 模式：
  * 同名接口改走 /wallet/，并且只认比链头落后至少 N 个块（默认 20）的块，更新的块一律当作「还没到」。
  * 这样上层代码看到的行为和固化模式一样。
  *
  * <p>可靠性处理：
  * <ul>
  *   <li>限速：不超过配置的每秒请求数</li>
- *   <li>被限流（429/403）：所有线程一起冷却（默认 30 秒，服务端给了 Retry-After 就按它的）</li>
+ *   <li>被限流（429/403）：所有线程一起冷却（默认 30 秒，服务端给了 Retry-After 就按它的）。
+ *       403 只再试一次：冷却过后还是 403，就不是限流，而是 Key 失效或额度用完，直接报错</li>
  *   <li>网络错误、服务端 5xx：按 1、2、4……秒指数退避重试</li>
+ *   <li>HTTP 200 但内容不对（{"Error": …}，或不是这个接口该有的形状）：和 5xx 一样重试，用尽再报错</li>
  *   <li>数据不完整（批量取块少了块）：抛 {@link IncompleteDataException}，由调用方稍后重试</li>
  * </ul>
  */
@@ -190,7 +193,8 @@ public final class HttpTronNodeClient implements TronNodeClient {
             // 服务商背后是多台节点，链头高度会略有差异；已经确认过的高度不会因为碰到一台落后的节点而倒退
             return knownFinalBlock.accumulateAndGet(finalBlock, Math::max);
         }
-        JsonNode node = post(settings.solidityNodeUrl(), "/walletsolidity/getnowblock", "{}");
+        JsonNode node = post(settings.solidityNodeUrl(), "/walletsolidity/getnowblock", "{}",
+                HttpJsonParser::isBlockOrEmpty);
         return HttpJsonParser.parseBlock(node)
                 .orElseThrow(() -> new NodeException("getnowblock 没有返回区块: " + safe(node.toString())))
                 .number();
@@ -214,7 +218,7 @@ public final class HttpTronNodeClient implements TronNodeClient {
 
     @Override
     public long latestBlockNumber() {
-        JsonNode node = post(settings.fullNodeUrl(), "/wallet/getnowblock", "{}");
+        JsonNode node = post(settings.fullNodeUrl(), "/wallet/getnowblock", "{}", HttpJsonParser::isBlockOrEmpty);
         return HttpJsonParser.parseBlock(node)
                 .orElseThrow(() -> new NodeException("getnowblock 没有返回区块: " + safe(node.toString())))
                 .number();
@@ -228,7 +232,7 @@ public final class HttpTronNodeClient implements TronNodeClient {
             return Optional.empty();
         }
         JsonNode node = post(dataUrl, dataPrefix + "/getblockbynum",
-                "{\"num\":" + number + "}");
+                "{\"num\":" + number + "}", HttpJsonParser::isBlockOrEmpty);
         Optional<Block> block = HttpJsonParser.parseBlock(node);
         block.ifPresent(b -> {
             if (b.number() != number) {
@@ -249,7 +253,8 @@ public final class HttpTronNodeClient implements TronNodeClient {
             throw new IncompleteDataException(notFinalMessage(endExclusive - 1));
         }
         JsonNode node = post(dataUrl, dataPrefix + "/getblockbylimitnext",
-                "{\"startNum\":" + startInclusive + ",\"endNum\":" + endExclusive + "}");
+                "{\"startNum\":" + startInclusive + ",\"endNum\":" + endExclusive + "}",
+                HttpJsonParser::isBlockListOrEmpty);
         List<Block> blocks = HttpJsonParser.parseBlockList(node).stream()
                 .sorted(Comparator.comparingLong(Block::number))
                 .toList();
@@ -282,7 +287,7 @@ public final class HttpTronNodeClient implements TronNodeClient {
             throw new IncompleteDataException(notFinalMessage(blockNumber));
         }
         JsonNode node = post(dataUrl, dataPrefix + "/gettransactioninfobyblocknum",
-                "{\"num\":" + blockNumber + "}");
+                "{\"num\":" + blockNumber + "}", HttpJsonParser::isTransactionInfoListOrEmpty);
         List<TransactionInfo> infos = HttpJsonParser.parseTransactionInfos(node);
         for (TransactionInfo info : infos) {
             if (info.blockNumber() != blockNumber) {
@@ -305,13 +310,15 @@ public final class HttpTronNodeClient implements TronNodeClient {
         if (!isFinal(number)) {
             throw new IncompleteDataException(notFinalMessage(number));
         }
-        JsonNode blockJson = post(dataUrl, dataPrefix + "/getblockbynum", "{\"num\":" + number + "}");
+        JsonNode blockJson = post(dataUrl, dataPrefix + "/getblockbynum", "{\"num\":" + number + "}",
+                HttpJsonParser::isBlockOrEmpty);
         Block block = HttpJsonParser.parseBlock(blockJson)
                 .orElseThrow(() -> new IncompleteDataException("节点上还没有块 " + number));
         if (block.number() != number) {
             throw new NodeException("请求块 " + number + "，节点却返回了块 " + block.number());
         }
-        JsonNode infosJson = post(dataUrl, dataPrefix + "/gettransactioninfobyblocknum", "{\"num\":" + number + "}");
+        JsonNode infosJson = post(dataUrl, dataPrefix + "/gettransactioninfobyblocknum", "{\"num\":" + number + "}",
+                HttpJsonParser::isTransactionInfoListOrEmpty);
         return new RawBlock(blockJson, infosJson,
                 BlockWithReceipts.of(block, HttpJsonParser.parseTransactionInfos(infosJson), coverage));
     }
@@ -353,8 +360,11 @@ public final class HttpTronNodeClient implements TronNodeClient {
 
     /**
      * 发一个 POST 请求并解析 JSON；失败时重试，重试用尽抛 {@link NodeException}。
+     *
+     * @param expected 这个接口正常返回的形状（见 {@link HttpJsonParser} 里的 is… 方法）。HTTP 200 但形状不对时
+     *                 按故障重试，不交给解析：否则看不懂的报错对象会被当成「节点上还没有这个块」
      */
-    JsonNode post(String baseUrl, String path, String jsonBody) {
+    JsonNode post(String baseUrl, String path, String jsonBody, Predicate<JsonNode> expected) {
         HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(baseUrl + path))
                 .timeout(settings.requestTimeout())
                 .header("Content-Type", "application/json")
@@ -366,6 +376,7 @@ public final class HttpTronNodeClient implements TronNodeClient {
         HttpRequest request = builder.build();
 
         String lastError = null;
+        boolean forbiddenBefore = false;
         for (int attempt = 1; attempt <= settings.maxAttempts(); attempt++) {
             Duration retryAfter = null;
             boolean rateLimited = false;
@@ -387,14 +398,27 @@ public final class HttpTronNodeClient implements TronNodeClient {
                         throw new IOException("响应为空");
                     }
                     if (node.isObject() && node.has("Error")) {
-                        // java-tron 对参数错误会返回 200 + {"Error": "..."}，重试没有意义
-                        throw new NodeException(path + " 返回错误: " + safe(node.path("Error").asText()));
+                        // java-tron 参数错了回 200 + {"Error": …}，节点内部出异常（实测空指针）也这样回。分不清是哪种，
+                        // 就按普通故障重试：参数错误多等几秒，偶发的内部异常却不会让回填停下
+                        throw new IOException("节点返回错误: " + safe(node.path("Error").asText()));
+                    }
+                    if (!expected.test(node)) {
+                        // 200 但不是这个接口该有的形状（如 {"code":"SERVER_BUSY"}、服务商自己的报错对象）。
+                        // 只说形状、不带内容：内容来自服务商，可能回显了带 Key 的请求地址
+                        throw new IOException("返回了意外的格式: " + HttpJsonParser.shapeOf(node));
                     }
                     return node;
                 }
                 lastError = "HTTP " + code + " " + safe(bodyText);
                 if (!isRetryable(code)) {
                     throw new NodeException(path + " 请求失败: " + lastError + hintFor(code));
+                }
+                if (code == 403) {
+                    if (forbiddenBefore) {
+                        // 第一次 403 已经冷却过（TronGrid 超频封 30 秒，默认冷却也是 30 秒），再 403 就不是限流了
+                        throw new NodeException(path + " 冷却后第二次 403，不像是限流: " + lastError + hintFor(403));
+                    }
+                    forbiddenBefore = true;
                 }
                 rateLimited = code == 429 || code == 403;
                 retryAfter = parseRetryAfter(resp);
@@ -437,7 +461,8 @@ public final class HttpTronNodeClient implements TronNodeClient {
         return switch (code) {
             case 401 -> "（提示：401 表示服务商不认这个 Key。Key 在地址里的服务商（如 ZAN），检查地址是否完整、"
                     + "有没有把前缀粘贴两遍、末尾有没有多余的 /jsonrpc；请检查 config/local.properties）";
-            case 403 -> "（提示：403 可能是触发限流被临时封禁，也可能是 API Key 无效或没带上，请检查 config/local.properties）";
+            case 403 -> "（提示：403 可能是触发限流被临时封禁，也可能是 API Key 无效、没带上或额度用完，"
+                    + "请检查 config/local.properties 和服务商控制台的额度）";
             case 404 -> "（提示：接口路径不存在，检查节点地址是否正确、服务商是否支持这个接口。"
                     + "如果服务商只提供 /wallet/* 接口（如 ZAN），在 config/local.properties 里加一行 "
                     + "node.http.finality=confirmations）";

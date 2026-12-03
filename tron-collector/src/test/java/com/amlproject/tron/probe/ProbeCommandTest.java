@@ -1,5 +1,6 @@
 package com.amlproject.tron.probe;
 
+import com.amlproject.tron.node.HistoryCoverage;
 import com.amlproject.tron.node.NodeException;
 import com.amlproject.tron.node.TronNodeClient;
 import com.amlproject.tron.node.model.Block;
@@ -32,6 +33,7 @@ class ProbeCommandTest {
     static class FakeClient implements TronNodeClient {
         boolean withInternalTx = true;
         boolean hasHistory = true;
+        HistoryCoverage coverage = HistoryCoverage.FULL;
         Set<Long> receiptFailures = new HashSet<>();
         Set<Long> missingBlocks = new HashSet<>();
         Set<Long> requestedReceipts = new HashSet<>();
@@ -103,6 +105,11 @@ class ProbeCommandTest {
         }
 
         @Override
+        public HistoryCoverage historyCoverage() {
+            return coverage;
+        }
+
+        @Override
         public String describe() {
             return "假节点";
         }
@@ -137,10 +144,21 @@ class ProbeCommandTest {
     }
 
     @Test
-    void noInternalTransactionsIsAWarningNotAFailure() {
+    void noInternalTransactionsIsAWarningWhenConfigSaysTheSourceHasNone() {
         FakeClient c = new FakeClient();
         c.withInternalTx = false;
+        c.coverage = new HistoryCoverage(0, HEAD + 1); // 配置说：这个数据源扫到的这些块都没有内部交易
         String out = run(c, true);
+        assertTrue(out.contains("vm.saveInternalTx"), out);
+    }
+
+    @Test
+    void noInternalTransactionsFailsWhenConfigSaysTheSourceRecordsThem() {
+        // 阶段 1 问题 A：配置说「从这个块起有内部交易」，数据源却一条都没给，以前只是 ⚠、体检照样通过
+        FakeClient c = new FakeClient();
+        c.withInternalTx = false;
+        String out = run(c, false);
+        assertTrue(out.contains("internal-tx-from-block"), out);
         assertTrue(out.contains("vm.saveInternalTx"), out);
     }
 

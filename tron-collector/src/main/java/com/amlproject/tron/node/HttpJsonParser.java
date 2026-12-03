@@ -36,9 +36,30 @@ public final class HttpJsonParser {
     private HttpJsonParser() {
     }
 
-    /** 解析一个区块；节点对不存在的块返回 {}，此时得到 empty。 */
+    /** getnowblock、getblockbynum 的正常返回：一个块，或 {}（节点上没有这个块）。 */
+    public static boolean isBlockOrEmpty(JsonNode node) {
+        return node != null && node.isObject() && (node.isEmpty() || node.has("block_header"));
+    }
+
+    /** getblockbylimitnext 的正常返回：{"block": [...]}，或 {}（这一段一个块都没有）。 */
+    public static boolean isBlockListOrEmpty(JsonNode node) {
+        return node != null && node.isObject() && (node.isEmpty() || node.path("block").isArray());
+    }
+
+    /** gettransactioninfobyblocknum 的正常返回：数组，或 {}（没有回执）。 */
+    public static boolean isTransactionInfoListOrEmpty(JsonNode node) {
+        return node != null && (node.isArray() || (node.isObject() && node.isEmpty()));
+    }
+
+    /**
+     * 解析一个区块；节点对不存在的块返回 {}，此时得到 empty。
+     * 只有 {} 算「没有这个块」，其他看不懂的形状一律报错，不能当成「块还没到」去等（和回执用同一个规矩）。
+     */
     public static Optional<Block> parseBlock(JsonNode node) {
-        if (node == null || !node.isObject() || !node.has("block_header")) {
+        if (!isBlockOrEmpty(node)) {
+            throw new NodeException("区块接口返回了意外的格式: " + shapeOf(node));
+        }
+        if (node.isEmpty()) {
             return Optional.empty();
         }
         JsonNode raw = node.path("block_header").path("raw_data");
@@ -154,12 +175,12 @@ public final class HttpJsonParser {
      */
     public static List<TransactionInfo> parseTransactionInfos(JsonNode node) {
         List<TransactionInfo> list = new ArrayList<>();
-        if (node != null && node.isObject() && node.isEmpty()) {
-            return list;
-        }
-        if (node == null || !node.isArray()) {
+        if (!isTransactionInfoListOrEmpty(node)) {
             // 只说形状（类型和字段名），不带内容：内容来自服务商，可能回显了带 Key 的请求地址
             throw new NodeException("回执接口返回了意外的格式: " + shapeOf(node));
+        }
+        if (node.isObject()) {
+            return list; // {}
         }
         for (JsonNode info : node) {
             list.add(parseTransactionInfo(info));

@@ -234,10 +234,18 @@ public final class ProbeCommand {
             // 「没检查成」和「检查结果是没有」必须分开说，否则会误导判断
             failures++;
             out.printf("      ✗ 有 %d 个块的回执没取到，这一项不能下结论。%n", planned - scanned);
+        } else if (internalCount == 0 && client.historyCoverage().hasInternalTx(fromBlock)) {
+            // 配置（node.history.internal-tx-from-block）说这些块应该有内部交易，数据源却一条都没给：
+            // 不报错的话，经合约转出的 TRX 会整段漏记，而程序看起来一切正常（阶段 1 问题 A）
+            failures++;
+            out.printf("      ✗ 一条都没有，但配置说这个数据源从块 %,d 起有内部交易（node.history.internal-tx-from-block）。%n",
+                    client.historyCoverage().internalTxFromBlock());
+            out.println("        最可能的原因：节点没开 vm.saveInternalTx，或者配置的边界不对（用 coverage 命令重测）。");
+            out.println("        不处理的话，经合约转出的 TRX 会漏记，而且不会有任何报错。扫的块很少（--scan 1、2）时也可能是碰巧没有。");
         } else if (internalCount == 0) {
             out.println("      ⚠ 一条都没有。最可能的原因：这个服务商的节点没开启 vm.saveInternalTx，拿不到内部交易。");
             out.println("        影响：经智能合约转出的 TRX（如 DEX 兑换后打给用户的 TRX）会断链。等自建节点开启该开关后补上。");
-            out.println("        （这是已知限制，不算体检失败。阶段 1 会用真实数据再确认一次字段确实不存在。）");
+            out.println("        （配置里已经写明这段没有内部交易，所以是已知限制，不算体检失败。）");
         } else {
             out.println("      ✓ 服务商返回了内部交易");
         }

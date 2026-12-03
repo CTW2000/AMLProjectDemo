@@ -184,17 +184,68 @@ class HttpTronNodeClientTest {
     }
 
     @Test
-    void doesNotRetryNodeSideErrorOrMissingPath() {
-        reply("/walletsolidity/gettransactioninfobyblocknum", Reply.ok("{\"Error\":\"NumberFormatException\"}"));
-        try (var c = client(null, 5)) {
+    void nodeSideErrorIsRetriedButMissingPathIsNot() {
+        // {"Error": …} 分不清是参数错（重试没用）还是节点内部偶发异常（重试能好），按普通故障重试，用尽再报错
+        reply("/walletsolidity/gettransactioninfobyblocknum", Reply.ok("{\"Error\":\"NumberFormatException\"}"),
+                Reply.ok("{\"Error\":\"NumberFormatException\"}"));
+        try (var c = client(null, 2)) {
             NodeException e = assertThrows(NodeException.class, () -> c.getTransactionInfos(1));
-            assertTrue(e.getMessage().contains("NumberFormatException"));
-            assertEquals(1, c.requestCount(), "参数错误重试也没用，只发一次");
+            assertTrue(e.getMessage().contains("NumberFormatException"), e.getMessage());
+            assertEquals(2, c.requestCount(), "重试用尽才报错");
 
-            // 没配置的路径返回 404
+            // 没配置的路径返回 404：重试不会好，只发一次
             NodeException e404 = assertThrows(NodeException.class, () -> c.getBlocks(0, 2));
             assertTrue(e404.getMessage().contains("404"));
+            assertEquals(3, c.requestCount());
+        }
+    }
+
+    @Test
+    void nodeInternalErrorIsRetriedThenSucceeds() {
+        // 节点内部异常也以 200 + {"Error": …} 返回（阶段 0 实验 X1）；偶发一次不该让回填停下
+        reply("/walletsolidity/getnowblock",
+                Reply.ok("{\"Error\":\"class java.lang.NullPointerException : null\"}"),
+                Reply.ok("{\"blockID\":\"x\",\"block_header\":{\"raw_data\":{\"number\":4}}}"));
+        try (var c = client(null, 3)) {
+            assertEquals(4L, c.latestSolidifiedBlockNumber());
             assertEquals(2, c.requestCount());
+        }
+    }
+
+    @Test
+    void unrecognizedBlockReplyIsRetriedThenAnErrorNotAMissingBlock() {
+        // 200 + 看不懂的对象（不是 {}，也没有 block_header）：以前当成「节点上还没有这个块」，上层会对着它一直重试
+        reply("/walletsolidity/getblockbynum",
+                Reply.ok("{\"code\":\"SERVER_BUSY\"}"), Reply.ok("{\"code\":\"SERVER_BUSY\"}"));
+        try (var c = client(null, 2)) {
+            NodeException e = assertThrows(NodeException.class, () -> c.getBlock(5));
+            assertEquals(2, c.requestCount(), "先按普通故障重试，用尽后报错");
+            assertTrue(e.getMessage().contains("[code]"), "要说清返回了什么形状：" + e.getMessage());
+            assertFalse(e.getMessage().contains("SERVER_BUSY"), "不带服务商写的内容：" + e.getMessage());
+        }
+    }
+
+    @Test
+    void busyReceiptReplyIsRetriedThenSucceeds() {
+        // 同一种情况，取回执和取块用同一个规矩：以前取回执遇到一次就停下
+        reply("/walletsolidity/gettransactioninfobyblocknum", Reply.ok("{\"code\":\"SERVER_BUSY\"}"), Reply.ok("[]"));
+        try (var c = client(null, 3)) {
+            assertTrue(c.getTransactionInfos(5).isEmpty());
+            assertEquals(2, c.requestCount());
+        }
+    }
+
+    @Test
+    void repeated403StopsAfterOneCooldownWithKeyHint() {
+        // 一直 403：第一次按限流冷却后再试一次（TronGrid 超频封 30 秒，冷却正好 30 秒），还是 403 就不是限流了，
+        // 直接报 Key 或额度问题，不再把 5 次都耗完（默认配置下要 2 分钟）
+        Reply forbidden = Reply.error(403, "{\"success\":false}");
+        reply("/walletsolidity/getnowblock", forbidden, forbidden, forbidden, forbidden, forbidden);
+        try (var c = client(null, 5)) {
+            NodeException e = assertThrows(NodeException.class, c::latestSolidifiedBlockNumber);
+            assertEquals(2, c.requestCount(), "403 只再试一次");
+            assertTrue(e.getMessage().contains("第二次 403"), e.getMessage());
+            assertTrue(e.getMessage().contains("额度"), e.getMessage());
         }
     }
 
@@ -514,8 +565,9 @@ class HttpTronNodeClientTest {
     @Test
     void keyEchoedInA200ResponseIsHiddenInExceptionsAndLogs() {
         String block = KEY_PATH + "/walletsolidity/getblockbynum";
+        String errorReply = "{\"Error\":\"class java.lang.IllegalArgumentException : bad path " + block + "\"}";
         reply(block, Reply.ok("Cannot POST " + block), Reply.ok("Cannot POST " + block),
-                Reply.ok("{\"Error\":\"class java.lang.IllegalArgumentException : bad path " + block + "\"}"));
+                Reply.ok(errorReply), Reply.ok(errorReply));
         ListAppender<ILoggingEvent> logs = captureLogs();
         try (var c = keyInPathClient(2)) {
             NodeException notJson = assertThrows(NodeException.class, () -> c.getBlock(1));
