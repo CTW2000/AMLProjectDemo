@@ -135,7 +135,7 @@ public final class SyncLoop {
     public Result run(Duration maxRuntime) {
         started = ticker.nanoTime();
         requestsAtStart = client.requestCount();
-        long deadline = maxRuntime == null ? Long.MAX_VALUE : started + maxRuntime.toNanos();
+        long deadline = maxRuntime == null ? 0 : started + maxRuntime.toNanos();
         try {
             start();
             while (!stopRequested) {
@@ -143,7 +143,7 @@ public final class SyncLoop {
                 if (maxRuntime != null && now - deadline >= 0) {
                     return finish(0, "跑满了设定的时间（" + maxRuntime.toMinutes() + " 分钟）");
                 }
-                if (now - nextCanaryAt >= 0) {
+                if (s.canaryBlock() >= 0 && now - nextCanaryAt >= 0) {
                     checkCanary();
                     nextCanaryAt = ticker.nanoTime() + s.canaryInterval().toNanos();
                     continue;
@@ -167,12 +167,20 @@ public final class SyncLoop {
                     backfillStep();
                     continue;
                 }
-                long wake = Math.min(Math.min(nextPollAt, nextStatusAt), Math.min(nextCanaryAt, nextRollupAt));
-                wake = Math.min(wake, backfillWakeAt(now));
-                if (maxRuntime != null) {
-                    wake = Math.min(wake, deadline);
+                // 按「还差多久」比，不按绝对时刻比：nanoTime 的起点是任意的（可以是负数），拿 Long.MAX_VALUE
+                // 当「不用等」的截止时刻，相减会溢出
+                long delay = Math.min(MAX_SLEEP.toNanos(), Math.min(nextPollAt - now, nextStatusAt - now));
+                delay = Math.min(delay, nextRollupAt - now);
+                if (s.canaryBlock() >= 0) {
+                    delay = Math.min(delay, nextCanaryAt - now);
                 }
-                ticker.sleep(Duration.ofNanos(Math.max(0, Math.min(wake - now, MAX_SLEEP.toNanos()))));
+                if (plan != null) {
+                    delay = Math.min(delay, backfillDelay(now));
+                }
+                if (maxRuntime != null) {
+                    delay = Math.min(delay, deadline - now);
+                }
+                ticker.sleep(Duration.ofNanos(Math.max(0, delay)));
             }
             return finish(0, "收到停止信号");
         } catch (SyncStoppedException e) {
@@ -209,7 +217,6 @@ public final class SyncLoop {
             checkCanary();
             nextCanaryAt = ticker.nanoTime() + s.canaryInterval().toNanos();
         } else {
-            nextCanaryAt = Long.MAX_VALUE;
             say("金丝雀块检查：关闭（sync.canary.block = -1）");
         }
 
@@ -369,17 +376,15 @@ public final class SyncLoop {
         return budget.tryTake(cost(pending), now);
     }
 
-    private long backfillWakeAt(long now) {
-        if (plan == null) {
-            return Long.MAX_VALUE;
-        }
+    /** 回填还要等多少纳秒才能做下一步（只在 plan != null 时调用）。 */
+    private long backfillDelay(long now) {
         if (now - backfillResumeAt < 0) {
-            return backfillResumeAt;
+            return backfillResumeAt - now;
         }
         if (pending == null) {
-            return now;
+            return 0;
         }
-        return now + budget.nanosUntil(cost(pending), now);
+        return budget.nanosUntil(cost(pending), now);
     }
 
     /** 取一批块要几次请求：一个块用 getblockbynum，多个块用 getblockbylimitnext；再加每块一次回执。 */

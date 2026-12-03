@@ -132,6 +132,21 @@ class SyncLoopTest {
     }
 
     @Test
+    void worksWhenTheMonotonicClockIsNegative() {
+        // System.nanoTime() 的起点是任意的，可以是负数；「不检查」不能靠 Long.MAX_VALUE 当截止时间（相减会溢出）
+        FakeTicker t = new FakeTicker();
+        t.nanos = -5_000_000_000_000L;
+        FakeChain c = new FakeChain(t, HEIGHT);
+        FakeSink k = new FakeSink();
+
+        SyncLoop.Result r = new SyncLoop(c, k, settings(), out, t).run(Duration.ofMinutes(2));
+
+        assertEquals(0, r.exitCode(), output());
+        assertFalse(c.receiptRequests.contains(-1L), "金丝雀块关着（-1），不能去取块 -1 的回执");
+        assertTrue(k.committed.size() >= 39, "两分钟约 40 块: " + k.committed.size());
+    }
+
+    @Test
     void stopRequestEndsTheLoopCleanly() {
         SyncLoop loop = new SyncLoop(chain, sink, settings(), out, ticker);
         loop.requestStop();
