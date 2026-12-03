@@ -45,10 +45,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 /**
  * 连真的 ClickHouse 测写入纪律。设置了环境变量 CLICKHOUSE_URL 才运行（没有 ClickHouse 时自动跳过），例如：
  * <pre>
- *   docker run -d --name ch -p 8123:8123 -e CLICKHOUSE_PASSWORD=devpass clickhouse/clickhouse-server:26.8
+ *   docker run -d --name ch -p 8123:8123 -e CLICKHOUSE_PASSWORD=devpass -e TZ=Asia/Shanghai clickhouse/clickhouse-server:26.8
  *   CLICKHOUSE_URL=http://localhost:8123 CLICKHOUSE_PASSWORD=devpass mvn test
  * </pre>
  * 每个测试新建一个随机名字的库，测完删掉，不碰 tron 库。
+ *
+ * <p>服务器必须<b>不是</b> UTC 时区（上面的 TZ=Asia/Shanghai）：汇总按 UTC 切天，服务器本身是 UTC 时，
+ * 「SQL 里忘了写 'UTC'」这种错误结果碰巧也对，测不出来。{@link #serverIsNotOnUtcSoTheUtcDayBoundaryIsReallyTested} 守着这一点。
  *
  * <p>为了不让测试只在「默认查询会自动去重」时才通过，所有计数都<b>不加 FINAL</b>：
  * 重复的行在合并前都查得到，计数对得上才说明真的没写重复。
@@ -86,6 +89,15 @@ class ClickHouseIntegrationTest {
         return ch.queryLong("SELECT count() FROM " + ch.database() + "." + table + " WHERE " + where);
     }
 
+    /** 见类注释：在 UTC 服务器上，按 UTC 切天的那些断言会碰巧通过，等于没测。直接失败，并说怎么改。 */
+    @Test
+    void serverIsNotOnUtcSoTheUtcDayBoundaryIsReallyTested() {
+        // 2026-12-01 00:00:00 UTC 在服务器时区里是几点；12 月取值，避开夏令时让伦敦这类时区碰巧不是 0
+        long hour = ch.queryLong("SELECT toHour(toDateTime(1796083200))");
+        assertTrue(hour != 0, "测试用的 ClickHouse 是 UTC（或零时差）时区，按 UTC 切天的测试会碰巧通过。"
+                + "请用 docker run ... -e TZ=Asia/Shanghai 重新起一个测试库");
+    }
+
     @Test
     void schemaCanBeAppliedAgain() {
         assertEquals(13, Schema.apply(ch));
@@ -108,6 +120,50 @@ class ClickHouseIntegrationTest {
             }
             assertEquals(columns, fields, e.getKey());
         }
+    }
+
+    /**
+     * 写入前查重用的排序键（RowMapper.SORT_KEYS）必须和表上真正的排序键一模一样：
+     * 写窄了，键相同的两行会被数据库悄悄合成一行；写宽了，查重就拦不住这种情况。
+     */
+    @Test
+    void sortKeysCheckedBeforeWritingAreTheTablesSortKeys() {
+        Map<String, String> actual = new java.util.TreeMap<>();
+        for (JsonNode r : ch.query("SELECT name, sorting_key FROM system.tables WHERE database = '" + ch.database()
+                + "' AND engine LIKE '%MergeTree'")) {
+            actual.put(r.get("name").asText(), r.get("sorting_key").asText());
+        }
+        for (Map.Entry<String, List<String>> e : RowMapper.SORT_KEYS.entrySet()) {
+            assertEquals(actual.get(e.getKey()), String.join(", ", e.getValue()), e.getKey());
+        }
+        Set<String> written = new TreeSet<>(RowMapper.INSERT_ORDER);
+        written.add("blocks");
+        assertEquals(written, RowMapper.SORT_KEYS.keySet(), "程序直接写的每张表都要查重");
+    }
+
+    /**
+     * 每个写入请求显式带的两个设置，26.8 的默认值正好相反。删掉它们：字段名拼错会被悄悄丢掉、
+     * 往文本列写 null 会悄悄变成空串，都不报错。这里确认它们真的在生效。
+     * （往数字列写 null，两个设置都管不了，会存成 0；靠 Java 记录用基本类型保证不出现。）
+     */
+    @Test
+    void strictInsertSettingsTurnSilentLossIntoErrors() {
+        ObjectNode row = RowMapper.map(List.of(StoreFixtures.block(700, D, List.of())), "s").blocks().get(0);
+        ClickHouseException extra = assertThrows(ClickHouseException.class,
+                () -> ch.insert("blocks", List.of(row.deepCopy().put("sourse", "typo"))));
+        assertTrue(extra.getMessage().contains("sourse"), extra.getMessage());
+        assertThrows(ClickHouseException.class, () -> ch.insert("blocks", List.of(row.deepCopy().putNull("source"))));
+        assertEquals(0, count("blocks"));
+        ch.insert("blocks", List.of(row));
+        assertEquals(1, count("blocks"), "同一行去掉问题字段就能写进去，说明上面是设置在起作用");
+    }
+
+    /** 同一批里同一个块出现两次：在查库之前就拒绝，什么都不写。 */
+    @Test
+    void theSameBlockTwiceInOneBatchIsRefused() {
+        BlockExtraction b = StoreFixtures.block(800, D, List.of());
+        assertThrows(IllegalArgumentException.class, () -> new ClickHouseWriter(ch, "s").write(List.of(b, b)));
+        assertEquals(0, count("blocks"));
     }
 
     /** 27 个真实样例块写进去，每张表的行数和解析结果一致，地址视角是转账的两倍，金额和时间原样往返。 */
@@ -159,10 +215,14 @@ class ClickHouseIntegrationTest {
         assertEquals(before, count("transfers") + count("address_transfers") + count("transactions"));
     }
 
-    /** 明细写完、提交之前崩了：块没提交；重试时先清残留再写，结果和一次写成完全一样。 */
+    /**
+     * 明细写完、提交之前崩了：块没提交；重试时先清残留再写，结果和一次写成完全一样。
+     * 逐张核对全部 7 张明细表：哪张表漏清，那张表的行数就会翻倍。
+     */
     @Test
     void crashBeforeCommitIsCleanedUpOnRetry() throws Exception {
-        List<BlockExtraction> blocks = StoreFixtures.realBlocks();
+        List<BlockExtraction> blocks = new java.util.ArrayList<>(StoreFixtures.realBlocks());
+        blocks.add(StoreFixtures.everyTable(100, D)); // 保证 7 张表都有残留
         ClickHouseWriter crashing = new ClickHouseWriter(ch, "api.zan.top", table -> {
             if (table.equals("blocks")) {
                 throw new ClickHouseException("模拟：提交前进程崩了", 0);
@@ -170,16 +230,51 @@ class ClickHouseIntegrationTest {
         });
         assertThrows(ClickHouseException.class, () -> crashing.write(blocks));
         assertEquals(0, count("blocks"), "没提交");
+        Map<String, Long> afterCrash = new java.util.LinkedHashMap<>();
+        for (String t : RowMapper.DETAIL_TABLES) {
+            afterCrash.put(t, count(t));
+            assertTrue(afterCrash.get(t) > 0, t + " 应该有残留，否则这张表的清理没被测到");
+        }
         long transfers = blocks.stream().mapToLong(b -> b.transfers().size()).sum();
-        assertEquals(transfers, count("transfers"), "但明细已经写进去了（这就是残留）");
+        assertEquals(transfers, afterCrash.get("transfers"), "明细已经写进去了（这就是残留）");
 
         ClickHouseWriter.Result r = new ClickHouseWriter(ch, "api.zan.top").write(blocks);
         assertEquals(blocks.size(), r.written());
-        assertEquals(transfers, r.leftoversDeleted().get("transfers"));
-        assertEquals(2 * transfers, r.leftoversDeleted().get("address_transfers"));
-        assertEquals(transfers, count("transfers"), "不加 FINAL 也没有重复");
+        assertEquals(afterCrash, r.leftoversDeleted(), "每张表的残留都被找到并删掉");
+        for (String t : RowMapper.DETAIL_TABLES) {
+            assertEquals(afterCrash.get(t), count(t), t + "：不加 FINAL 也没有重复");
+        }
         assertEquals(2 * transfers, count("address_transfers"));
-        assertEquals(blocks.stream().mapToLong(b -> b.transactions().size()).sum(), count("transactions"));
+    }
+
+    /**
+     * 多副本表（Replicated，生产计划用 2 副本）默认给 INSERT 去重：同样的数据再写一遍会被当成「已经写过」悄悄丢掉。
+     * 而清残留后原样重写正是「同样的数据再写一遍」，结果会是块已提交、明细却是空的。
+     * 单机表默认不去重，这里把每张表的去重窗口打开来模拟多副本，确认写入请求里的 deduplicate_insert=disable 在起作用。
+     * （26.8 里只设旧的 insert_deduplicate=0 不管用，实测见阶段 2 文档。）
+     */
+    @Test
+    void rewriteAfterCleanupIsNotSwallowedByInsertDeduplication() {
+        List<String> tables = new ArrayList<>(RowMapper.DETAIL_TABLES);
+        tables.add("blocks");
+        for (String t : tables) {
+            ch.execute("ALTER TABLE " + ch.database() + "." + t + " MODIFY SETTING non_replicated_deduplication_window = 100");
+        }
+        List<BlockExtraction> blocks = List.of(StoreFixtures.everyTable(100, D));
+        assertThrows(ClickHouseException.class, () -> new ClickHouseWriter(ch, "s", t -> {
+            if (t.equals("blocks")) {
+                throw new ClickHouseException("模拟：提交前进程崩了", 0);
+            }
+        }).write(blocks));
+        Map<String, Long> afterCrash = new java.util.LinkedHashMap<>();
+        for (String t : RowMapper.DETAIL_TABLES) {
+            afterCrash.put(t, count(t));
+        }
+        new ClickHouseWriter(ch, "s").write(blocks);
+        assertEquals(1, count("blocks"));
+        for (String t : RowMapper.DETAIL_TABLES) {
+            assertEquals(afterCrash.get(t), count(t), t + "：清掉后重写的数据被当成重复丢掉了");
+        }
     }
 
     /**
@@ -201,6 +296,29 @@ class ClickHouseIntegrationTest {
         ch.execute("OPTIMIZE TABLE " + ch.database() + ".transfers FINAL");
         assertEquals(1, count("transfers"));
         assertEquals(1, count("transfers", "log_index = 7"));
+    }
+
+    /** 阶段 3 续跑、找缺口用的两个查询：区间左闭右开，撤销提交后不算，重写后的重复行不重复计。 */
+    @Test
+    void committedBlocksInARangeAndTheHighestOne() {
+        ClickHouseWriter w = new ClickHouseWriter(ch, "s");
+        assertTrue(w.maxCommitted().isEmpty(), "空库");
+        List<BlockExtraction> blocks = new ArrayList<>();
+        for (long n : List.of(100L, 101L, 103L, 105L)) {
+            blocks.add(StoreFixtures.block(n, D + n * 3000, List.of()));
+        }
+        w.write(blocks);
+        assertEquals(java.util.Set.of(101L, 103L), w.committed(101, 105), "105 不在 [101, 105) 里");
+        assertEquals(105L, w.maxCommitted().getAsLong());
+        w.uncommit(List.of(103L));
+        assertEquals(java.util.Set.of(101L), w.committed(101, 105), "撤销提交的块不算");
+        w.write(List.of(blocks.get(2)));
+        w.uncommit(List.of(105L));
+        w.write(List.of(blocks.get(3)));
+        assertEquals(List.of(100L, 101L, 103L, 105L), List.copyOf(w.committed(0, 1000)), "重写后合并前的两行只算一个");
+        assertTrue(w.committed(7, 7).isEmpty());
+        assertThrows(IllegalArgumentException.class, () -> w.committed(0, ClickHouseWriter.MAX_RANGE + 1));
+        assertThrows(IllegalArgumentException.class, () -> w.committed(10, 5));
     }
 
     /** 已经由别的数据源写入的块不会被覆盖；要换就显式 uncommit（--reingest）再写。 */
@@ -281,7 +399,85 @@ class ClickHouseIntegrationTest {
         assertEquals(3, count("address_daily"), "先删这一天再算，没有旧行残留（不加 FINAL）");
     }
 
+    /** 2026-12-02 前后 5 个块：1000 在前一天，1001–1003 在这一天，1004 在后一天。A 这一天转出 3 笔、转入 1 笔。 */
+    /**
+     * 合并前，同一笔转账可能有两行排序键相同的副本：客户端等超时放弃了，服务端其实把那条 INSERT 写完了，
+     * 而重试时清残留又早于它落盘（见文档「已知限制」）。汇总用 FINAL，每个排序键只算一次。
+     */
+    @Test
+    void rollupCountsEachTransferOnceEvenWithSameKeyCopiesBeforeMerge() {
+        writeOneFullDay(new ClickHouseWriter(ch, "s"));
+        ch.execute("INSERT INTO " + ch.database() + ".transfers SELECT * FROM " + ch.database()
+                + ".transfers WHERE block_number = 1002");
+        assertEquals(8, count("address_transfers", "block_number = 1002"), "两笔转账 × 两个视角 × 两份");
+        new DailyRollup(ch).rollup(LocalDate.of(2026, 12, 2));
+        JsonNode a = ch.query("SELECT in_count, out_count FROM " + ch.database() + ".address_daily WHERE address = '"
+                + A + "'").get(0);
+        assertEquals(1, a.get("in_count").asLong(), "B → A 只算一次");
+        assertEquals(3, a.get("out_count").asLong());
+    }
+
+    void writeOneFullDay(ClickHouseWriter w) {
+        w.write(List.of(
+                StoreFixtures.block(1000, D - 3000, List.of(StoreFixtures.trx(1000, D - 3000, 0, A, B, BigInteger.ONE))),
+                StoreFixtures.block(1001, D, List.of(StoreFixtures.trx(1001, D, 0, A, B, BigInteger.TEN))),
+                StoreFixtures.block(1002, D + 60_000, List.of(StoreFixtures.trx(1002, D + 60_000, 0, A, C, BigInteger.TEN),
+                        StoreFixtures.trx(1002, D + 60_000, 1, B, A, BigInteger.TWO))),
+                StoreFixtures.block(1003, D + DAY_MS - 3000, List.of(StoreFixtures.trx(1003, D + DAY_MS - 3000, 0, A, B, BigInteger.TEN))),
+                StoreFixtures.block(1004, D + DAY_MS, List.of())));
+    }
+
+    /** 提交标记说有、明细却没有的块（两个写入者撞坏的样子）：这一天拒绝汇总，并报出块号。 */
+    @Test
+    void rollupRefusesADayWhoseCommittedBlockHasMissingDetails() {
+        writeOneFullDay(new ClickHouseWriter(ch, "s"));
+        ch.delete("DELETE FROM " + ch.database() + ".transfers WHERE block_number = 1002");
+        DailyRollup rollup = new DailyRollup(ch);
+        LocalDate day = LocalDate.of(2026, 12, 2);
+        DailyRollup.Coverage c = rollup.coverage(day);
+        assertFalse(c.complete());
+        assertTrue(c.missingReason().contains("1,002"), c.missingReason());
+        assertThrows(IllegalStateException.class, () -> rollup.rollup(day));
+        assertEquals(0, count("address_daily"));
+    }
+
+    /** 重算失败时旧结果原样留着：以前是先删后写，INSERT 失败这一天就空了，而且不算过期，再也不会被重算。 */
+    @Test
+    void failedRecomputeKeepsThePreviousResult() {
+        writeOneFullDay(new ClickHouseWriter(ch, "s"));
+        DailyRollup rollup = new DailyRollup(ch);
+        LocalDate day = LocalDate.of(2026, 12, 2);
+        rollup.rollup(day);
+        assertEquals(3, count("address_daily"));
+        ch.execute("ALTER TABLE " + ch.database() + ".address_daily ADD CONSTRAINT always_fails CHECK in_count > 1000000");
+        assertThrows(ClickHouseException.class, () -> rollup.rollup(day));
+        assertEquals(3, count("address_daily"), "旧结果还在");
+        assertEquals(1, ch.queryLong("SELECT in_count FROM " + ch.database() + ".address_daily WHERE address = '" + A + "'"));
+        ch.execute("ALTER TABLE " + ch.database() + ".address_daily DROP CONSTRAINT always_fails");
+        rollup.rollup(day);
+        assertEquals(3, count("address_daily"), "新结果写入、旧结果删掉，不加 FINAL 也只有一份");
+    }
+
     /** ingest 命令：节点偶尔没给全会重取，写 ClickHouse 失败会整批重写，最后数据不多不少。 */
+    /** 命令行这一层的 --reingest：不加时别的数据源写的块原样跳过并提醒；加了才整段换成当前数据源，行数不变。 */
+    @Test
+    void ingestReplacesAnotherSourcesBlocksOnlyWithReingest() throws Exception {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        PrintStream out = new PrintStream(buf, true, StandardCharsets.UTF_8);
+        assertTrue(new IngestCommand(new FakeNode(2000, 2009), new ClickHouseWriter(ch, "old"), out, 1)
+                .run(2009L, 10, 4, false));
+        buf.reset();
+        assertTrue(new IngestCommand(new FakeNode(2000, 2009), new ClickHouseWriter(ch, "new"), out, 1)
+                .run(2009L, 10, 4, false));
+        assertEquals(10, count("blocks", "source = 'old'"), "不加 --reingest 不换");
+        assertTrue(buf.toString(StandardCharsets.UTF_8).contains("别的数据源写的"), buf.toString(StandardCharsets.UTF_8));
+        assertTrue(new IngestCommand(new FakeNode(2000, 2009), new ClickHouseWriter(ch, "new"), out, 1)
+                .run(2009L, 10, 4, true));
+        assertEquals(10, count("blocks", "source = 'new'"));
+        assertEquals(10, count("blocks"), "撤销提交后重写，不加 FINAL 也只有一份");
+        assertEquals(10, count("transfers"));
+    }
+
     @Test
     void ingestRetriesFlakyNodeAndFailedWrites() throws Exception {
         FakeNode node = new FakeNode(2000, 2009);

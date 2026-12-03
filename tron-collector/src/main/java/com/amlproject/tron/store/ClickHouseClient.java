@@ -33,7 +33,11 @@ import java.util.regex.Pattern;
  *       中途出错只写在正文里，按状态码判断成败会误判。</li>
  *   <li>{@code async_insert=0}：同步写入，一条 INSERT 返回成功就是已落盘，不和别的写入合并。</li>
  *   <li>{@code input_format_skip_unknown_fields=0}：行里有表没有的字段（字段名拼错）就报错，而不是悄悄丢掉。</li>
- *   <li>{@code input_format_null_as_default=0}：往不允许空的列写 null 就报错，而不是悄悄换成空串或 0。</li>
+ *   <li>{@code input_format_null_as_default=0}：往不允许空的文本列写 null 就报错，而不是悄悄换成空串。
+ *       管不了数字列：往数字列写 null，开不开它都会存成 0（26.8 实测）。我们的数字字段都是 Java 基本类型，不会是 null。</li>
+ *   <li>{@code deduplicate_insert=disable}：不做 INSERT 去重。多副本表（Replicated）默认开着去重，
+ *       清掉残留后原样重写会被当成「已经写过」悄悄丢掉，块提交了明细却是空的。26.8 里这个设置管着旧的
+ *       insert_deduplicate，只设 insert_deduplicate=0 不管用（实测）。以后换版本时这个名字没了，所有写入会直接报错，不会悄悄失效。</li>
  * </ul>
  *
  * <p>密码放在请求头 X-ClickHouse-Key，不进地址、不进任何异常信息和日志。
@@ -151,6 +155,7 @@ public final class ClickHouseClient implements AutoCloseable {
         params.put("query", "INSERT INTO " + settings.database() + "." + table + " FORMAT JSONEachRow");
         params.put("input_format_skip_unknown_fields", "0");
         params.put("input_format_null_as_default", "0");
+        params.put("deduplicate_insert", "disable");
         send(body.toByteArray(), params);
     }
 

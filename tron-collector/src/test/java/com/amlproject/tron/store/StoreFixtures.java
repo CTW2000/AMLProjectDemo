@@ -82,7 +82,7 @@ final class StoreFixtures {
         for (Transfer t : transfers) {
             if (txs.stream().noneMatch(s -> s.txIndex() == t.txIndex())) {
                 txs.add(new TxSummary(number, timeMs, t.txHash(), t.txIndex(), "TransferContract", t.fromAddress(),
-                        t.toAddress(), true, "SUCCESS", 0, 0, 0, 0, 0, null));
+                        t.toAddress(), true, "SUCCESS", 0, 0, 0, 0, 0, null, null));
             }
         }
         return new BlockExtraction(number, hash(number), hash(number - 1), timeMs, txs, transfers, List.of(),
@@ -101,11 +101,11 @@ final class StoreFixtures {
         String tx2 = hash(number * 1000 + 2);
         List<TxSummary> txs = List.of(
                 new TxSummary(number, timeMs, tx0, 0, "AccountPermissionUpdateContract", A, null, true, "SUCCESS",
-                        100_000_000, 0, 0, 300, 0, null),
+                        100_000_000, 0, 0, 300, 0, null, null),
                 new TxSummary(number, timeMs, tx1, 1, "DelegateResourceContract", A, B, true, "SUCCESS", 0, 0, 0, 280,
-                        0, null),
+                        0, null, null),
                 new TxSummary(number, timeMs, tx2, 2, "ExchangeTransactionContract", B, null, true, null, 0, 0, 0, 0, 0,
-                        "{\"exchange_id\":7}"));
+                        "{\"exchange_id\":7}", "{\"exchange_received_amount\":12345}"));
         return new BlockExtraction(number, hash(number), hash(number - 1), timeMs, txs,
                 List.of(new Transfer(number, timeMs, tx2, 2, 3, TransferType.TRC20, C, A, B, BigInteger.TWO.pow(200))),
                 List.of(new ResourceDelegation(number, timeMs, tx1, 1, true, A, B, "ENERGY", 5_000_000, true, 100)),

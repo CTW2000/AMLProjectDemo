@@ -19,6 +19,8 @@ package com.amlproject.tron.extract;
  * @param netFeeSun        为带宽烧掉的 TRX，单位 sun
  * @param rawParams        节点给的原始参数（JSON 文本）。只有「会动钱、但还没解析成转账」的类型才有
  *                         （{@link BlockExtractor#UNPARSED_TYPES_THAT_MOVE_VALUE}，方案 A），其余为 null
+ * @param rawReceipt       同样只给这几种类型：回执里它特有的字段（JSON 文本），比如 Bancor 实际换到的数量只在这里；
+ *                         回执里没有特有字段时为 null
  */
 public record TxSummary(
         long blockNumber,
@@ -35,5 +37,6 @@ public record TxSummary(
         long energyFeeSun,
         long netUsage,
         long netFeeSun,
-        String rawParams) {
+        String rawParams,
+        String rawReceipt) {
 }

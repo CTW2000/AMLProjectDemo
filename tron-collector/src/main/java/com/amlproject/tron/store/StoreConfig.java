@@ -1,6 +1,7 @@
 package com.amlproject.tron.store;
 
 import com.amlproject.tron.config.AppConfig;
+import com.amlproject.tron.node.HttpTronNodeClient.Finality;
 
 import java.net.URI;
 import java.time.Duration;
@@ -24,9 +25,17 @@ public final class StoreConfig {
     /**
      * 数据源名 = 实际取数据的那个节点地址的主机名（加端口），如 api.zan.top、10.0.0.10:8091。写进 blocks.source。
      * 只取主机名：服务商的 Key 在地址路径里，不能进库。自动生成，不用人记得改配置；换节点地址就算换了数据源。
+     *
+     * <p>选哪个地址必须和取数客户端完全一致（同一个 {@link Finality#parse}，不分大小写），否则数据从一个节点取、标签写另一个。
+     * 只认识 http 节点：以后加了别的 node.type，要在这里加对应分支，不然直接报错，不会悄悄标错。
+     * 它只是标签，不是身份校验：同一个主机换了节点程序、或者主机换了别名，它都分辨不出。
      */
     public static String sourceName(AppConfig config) {
-        String url = "confirmations".equals(config.getString("node.http.finality"))
+        String type = config.getString("node.type");
+        if (!"http".equals(type)) {
+            throw new IllegalStateException("不知道 node.type=" + type + " 的数据源名怎么取，请在 StoreConfig.sourceName 里补上");
+        }
+        String url = Finality.parse(config.getString("node.http.finality")) == Finality.CONFIRMATIONS
                 ? config.getString("node.http.full-node-url")
                 : config.getString("node.http.solidity-node-url");
         URI u = URI.create(url);

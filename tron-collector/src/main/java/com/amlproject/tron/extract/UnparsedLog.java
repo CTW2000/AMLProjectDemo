@@ -11,7 +11,7 @@ import java.util.List;
  * @param txIndex     交易在块中的序号
  * @param logIndex    日志在回执里的序号
  * @param reason      为什么没解析
- * @param contract    发出日志的合约（Base58）；节点没给或地址不合法时为 null
+ * @param contract    发出日志的合约（Base58）；地址不合法时是节点给的原文（不以 T 开头）；节点没给时为 null
  * @param topics      原样的 topics
  * @param data        原样的 data（十六进制）
  */
@@ -39,7 +39,9 @@ public record UnparsedLog(
         /** 签名是 Transfer，但参数个数或长度不对。正常应为 0。 */
         TRANSFER_MALFORMED("transfer_malformed"),
         /** 真 USDT 合约发出的黑名单事件，但格式和已知的不一样（合约升级过？）。正常应为 0。 */
-        BLACKLIST_MALFORMED("blacklist_malformed");
+        BLACKLIST_MALFORMED("blacklist_malformed"),
+        /** 真 USDT 合约发出的其他事件（增发、销毁、暂停等，授权 Approval 除外）。增发不一定发 Transfer，对账要用。 */
+        USDT_OTHER("usdt_other");
 
         private final String dbName;
 

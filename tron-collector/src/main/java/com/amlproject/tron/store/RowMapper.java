@@ -39,6 +39,20 @@ final class RowMapper {
     static final List<String> INSERT_ORDER = List.of("transactions", "transfers", "resource_delegations",
             "account_events", "usdt_blacklist_events", "unparsed_logs");
 
+    /**
+     * 程序直接写的每张表的排序键（列名，顺序同 schema.sql 的 ORDER BY）。写入前按它查重；
+     * 连库测试拿它和 system.tables.sorting_key 逐表比对，改了表的排序键忘了改这里会变红。
+     * address_transfers 不在这里：它由物化视图从 transfers 生成，键是 transfers 的键加地址和方向。
+     */
+    static final Map<String, List<String>> SORT_KEYS = Map.of(
+            "blocks", List.of("block_number"),
+            "transactions", List.of("block_number", "tx_index"),
+            "transfers", List.of("block_number", "tx_index", "transfer_type", "log_index"),
+            "resource_delegations", List.of("receiver_address", "block_number", "tx_index"),
+            "account_events", List.of("address", "block_number", "tx_index", "event_type"),
+            "usdt_blacklist_events", List.of("address", "block_number", "tx_index", "log_index"),
+            "unparsed_logs", List.of("block_number", "tx_index", "log_index"));
+
     private static final JsonNodeFactory F = JsonNodeFactory.instance;
     private static final Pattern HASH = Pattern.compile("[0-9a-f]{64}");
 
@@ -61,13 +75,10 @@ final class RowMapper {
             detail.put(t, new ArrayList<>());
         }
         List<ObjectNode> blocks = new ArrayList<>();
-        Map<String, Set<String>> keys = new LinkedHashMap<>();
         for (BlockExtraction b : batch) {
             long n = b.blockNumber();
             long time = seconds(b.blockTimeMs(), n);
-            unique(keys, "blocks", n + "", n);
             for (TxSummary t : b.transactions()) {
-                unique(keys, "transactions", t.txIndex() + "", n);
                 detail.get("transactions").add(locate(n, time, t.txHash(), t.txIndex())
                         .put("contract_type", t.contractType())
                         .put("owner_address", t.ownerAddress())
@@ -79,10 +90,10 @@ final class RowMapper {
                         .put("energy_fee_sun", t.energyFeeSun())
                         .put("net_usage", t.netUsage())
                         .put("net_fee_sun", t.netFeeSun())
-                        .put("raw_params", t.rawParams()));
+                        .put("raw_params", t.rawParams())
+                        .put("raw_receipt", t.rawReceipt()));
             }
             for (Transfer t : b.transfers()) {
-                unique(keys, "transfers", t.txIndex() + "/" + t.type() + "/" + t.logIndex(), n);
                 detail.get("transfers").add(locate(n, time, t.txHash(), t.txIndex())
                         .put("log_index", t.logIndex())
                         .put("transfer_type", t.type().dbName())
@@ -92,7 +103,6 @@ final class RowMapper {
                         .put("amount_raw", t.amountRaw().toString()));
             }
             for (ResourceDelegation d : b.delegations()) {
-                unique(keys, "resource_delegations", d.receiverAddress() + "/" + d.txIndex(), n);
                 detail.get("resource_delegations").add(locate(n, time, d.txHash(), d.txIndex())
                         .put("action", d.delegate() ? "delegate" : "undelegate")
                         .put("owner_address", d.ownerAddress())
@@ -103,7 +113,6 @@ final class RowMapper {
                         .put("lock_period", d.lockPeriod()));
             }
             for (AccountEvent e : b.accountEvents()) {
-                unique(keys, "account_events", e.address() + "/" + e.txIndex() + "/" + e.kind(), n);
                 ObjectNode row = locate(n, time, e.txHash(), e.txIndex())
                         .put("event_type", e.kind().dbName())
                         .put("address", e.address())
@@ -114,7 +123,6 @@ final class RowMapper {
                 detail.get("account_events").add(row);
             }
             for (BlacklistEvent e : b.blacklistEvents()) {
-                unique(keys, "usdt_blacklist_events", e.address() + "/" + e.txIndex() + "/" + e.logIndex(), n);
                 detail.get("usdt_blacklist_events").add(locate(n, time, e.txHash(), e.txIndex())
                         .put("log_index", e.logIndex())
                         .put("event_type", e.kind().dbName())
@@ -122,7 +130,6 @@ final class RowMapper {
                         .put("amount_raw", e.amountRaw().toString()));
             }
             for (UnparsedLog l : b.unparsedLogs()) {
-                unique(keys, "unparsed_logs", l.txIndex() + "/" + l.logIndex(), n);
                 ObjectNode row = locate(n, time, l.txHash(), l.txIndex())
                         .put("log_index", l.logIndex())
                         .put("reason", l.reason().dbName())
@@ -141,6 +148,10 @@ final class RowMapper {
                     .put("internal_tx_recorded", b.internalTxRecorded())
                     .put("source", source));
         }
+        requireUniqueSortKeys("blocks", blocks); // 先查块：同一个块出现两次时，报这个比报它的交易重复更直接
+        for (Map.Entry<String, List<ObjectNode>> e : detail.entrySet()) {
+            requireUniqueSortKeys(e.getKey(), e.getValue());
+        }
         return new Rows(detail, blocks);
     }
 
@@ -157,9 +168,19 @@ final class RowMapper {
     }
 
     /** 出块时间毫秒 → 秒（Unix 时间戳）。按数字写进 DateTime('UTC') 列，和服务器时区无关。 */
+    /** DateTime 是 32 位无符号秒数，超出会被 JSON 悄悄回绕。 */
+    private static final long MAX_SECONDS = (1L << 32) - 1;
+
+    /**
+     * 出块时间（毫秒）→ 秒。时间决定分区，清残留也按它筛：块号大于 0 却没有时间（节点漏给时间戳会解析成 0），
+     * 这份数据会落进 1970 年的分区，以后同一个块按正确时间重写时清不掉它。所以拦下，整批失败。
+     */
     private static long seconds(long ms, long block) {
-        if (ms < 0) {
-            throw new IllegalStateException("块 " + block + " 出块时间是负数: " + ms);
+        if (ms < 0 || (ms == 0 && block > 0)) {
+            throw new IllegalStateException("块 " + block + " 出块时间不对: " + ms + "（节点没给时间戳？）");
+        }
+        if (ms / 1000 > MAX_SECONDS) {
+            throw new IllegalStateException("块 " + block + " 出块时间超出范围: " + ms);
         }
         return ms / 1000;
     }
@@ -171,10 +192,26 @@ final class RowMapper {
         return h;
     }
 
-    private static void unique(Map<String, Set<String>> keys, String table, String key, long block) {
-        if (!keys.computeIfAbsent(table, k -> new HashSet<>()).add(block + "/" + key)) {
-            throw new IllegalStateException("块 " + block + " 在表 " + table + " 里有两行的排序键相同（" + key
-                    + "），写进去会被当成同一行、悄悄少一行。这是解析层的问题，宁可整块失败");
+    /** 按 {@link #SORT_KEYS} 从真正要写的行里取键：查的就是数据库会拿来合并的那几列，不是另抄一份。 */
+    private static void requireUniqueSortKeys(String table, List<ObjectNode> rows) {
+        List<String> columns = SORT_KEYS.get(table);
+        if (columns == null) {
+            throw new IllegalStateException("表 " + table + " 没有登记排序键（RowMapper.SORT_KEYS）");
+        }
+        Set<List<String>> seen = new HashSet<>();
+        for (ObjectNode row : rows) {
+            List<String> key = new ArrayList<>(columns.size());
+            for (String c : columns) {
+                if (!row.has(c)) {
+                    throw new IllegalStateException("表 " + table + " 的行里没有排序键列 " + c);
+                }
+                key.add(row.get(c).asText());
+            }
+            if (!seen.add(key)) {
+                throw new IllegalStateException("块 " + row.get("block_number").asLong() + " 在表 " + table
+                        + " 里有两行的排序键相同（" + String.join(", ", columns) + " = " + String.join(", ", key)
+                        + "），写进去会被当成同一行、悄悄少一行。这是解析层的问题，宁可整块失败");
+            }
         }
     }
 

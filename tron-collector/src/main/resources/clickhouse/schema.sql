@@ -7,7 +7,9 @@
 --      最后才写 blocks 的那一行。blocks 里有这一行 = 这个块已完整写入（「提交」）。
 --   2. 已提交的块不再重写；没提交的块写之前先删掉它的残留（上次写到一半失败留下的）。
 --   3. 日汇总 address_daily 不用物化视图实时累加（重复写入会重复累加，事后去不掉），
---      改成整天写完后从明细重算一遍；重算是「先删这一天，再算这一天」，重跑多少次结果都一样。
+--      改成整天写完后从明细重算一遍；重算是「写入这一天的新结果，再删掉这一天更早算出的旧结果」，重跑多少次结果都一样。
+--      重算前会核对这一天每个块的明细行数等于 blocks 里记的 tx_count、transfer_count，对不上就拒绝汇总。
+--   4. 同一个库同时只能有一个写入进程（store/WriterLock）。两个进程同时写同一个块会留下明细不全的已提交块（实测见文档）。
 --
 -- 共同约定：
 --   * 时间一律 DateTime('UTC')。不写时区时按服务器时区算，服务器在东八区时 toDate() 会把 UTC 16 点以后的块
@@ -57,6 +59,7 @@ CREATE TABLE IF NOT EXISTS ${db}.transactions
     net_usage           UInt64,
     net_fee_sun         UInt64,
     raw_params          Nullable(String),          -- 方案 A：会动钱但还没解析成转账的 8 种类型，原样存节点给的参数（JSON）
+    raw_receipt         Nullable(String),          -- 方案 A：同样这 8 种，回执里它特有的字段（JSON），如 Bancor 实际换到的数量
     INDEX idx_tx_hash tx_hash TYPE bloom_filter GRANULARITY 4
 )
 ENGINE = ReplacingMergeTree
@@ -202,7 +205,8 @@ ENGINE = ReplacingMergeTree
 PARTITION BY toYYYYMM(block_time)
 ORDER BY (address, block_number, tx_index, log_index);
 
--- 一行 = 一条没能解析、原样保存的日志：4 个 topic 的 Transfer（一般是 NFT）、格式不对的 Transfer 或黑名单事件。
+-- 一行 = 一条没能解析、原样保存的日志：4 个 topic 的 Transfer（一般是 NFT）、格式不对的 Transfer 或黑名单事件，
+-- 以及真 USDT 合约的其他事件（增发、销毁等，授权 Approval 除外）。
 CREATE TABLE IF NOT EXISTS ${db}.unparsed_logs
 (
     block_number  UInt64,
@@ -210,8 +214,8 @@ CREATE TABLE IF NOT EXISTS ${db}.unparsed_logs
     tx_hash       FixedString(64),
     tx_index      UInt32,
     log_index     Int32,
-    reason        Enum8('transfer_4_topics' = 1, 'transfer_malformed' = 2, 'blacklist_malformed' = 3),
-    contract      Nullable(String),
+    reason        Enum8('transfer_4_topics' = 1, 'transfer_malformed' = 2, 'blacklist_malformed' = 3, 'usdt_other' = 4),
+    contract      Nullable(String),   -- Base58；地址不合法时是节点给的原文
     topics        Array(String),
     data          String
 )

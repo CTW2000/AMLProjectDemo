@@ -23,6 +23,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.Optional;
 
 /**
@@ -249,7 +250,31 @@ public final class HttpJsonParser {
                         receipt.path("energy_usage_total").asLong(0),
                         receipt.path("energy_fee").asLong(0),
                         receipt.path("net_usage").asLong(0),
-                        receipt.path("net_fee").asLong(0)));
+                        receipt.path("net_fee").asLong(0)),
+                extraFields(info));
+    }
+
+    /** 回执里的通用字段：上面已经单独解析，或者没有分析用途。其余字段都算「这类交易特有的」，原样保留。 */
+    private static final Set<String> COMMON_RECEIPT_FIELDS = Set.of("id", "fee", "blockNumber", "blockTimeStamp",
+            "contractResult", "contract_address", "receipt", "log", "result", "resMessage", "internal_transactions",
+            "packingFee");
+
+    /** 回执里各类交易特有的字段，原样拼成一个 JSON 对象；没有时为 null。不用列字段名，新类型的字段也不会漏。 */
+    private static String extraFields(JsonNode info) {
+        if (!info.isObject()) {
+            return null;
+        }
+        com.fasterxml.jackson.databind.node.ObjectNode extra = null;
+        for (var it = info.fields(); it.hasNext(); ) {
+            var e = it.next();
+            if (!COMMON_RECEIPT_FIELDS.contains(e.getKey())) {
+                if (extra == null) {
+                    extra = com.fasterxml.jackson.databind.node.JsonNodeFactory.instance.objectNode();
+                }
+                extra.set(e.getKey(), e.getValue());
+            }
+        }
+        return extra == null ? null : extra.toString();
     }
 
     /** 读文本字段；字段不存在时返回 null（而不是 Jackson 默认的空串），便于区分「没有」和「空」。 */

@@ -59,6 +59,9 @@ public final class BlockExtractor {
     /** Transfer(address,address,uint256) 事件签名的 Keccak-256 哈希，所有 TRC20/ERC20 代币都一样。 */
     public static final String TRANSFER_TOPIC = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
+    /** ERC20/TRC20 的 Approval(address,address,uint256)。授权事件量大，不存。 */
+    public static final String APPROVAL_TOPIC = "8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
+
     /** 内部交易里真正转移了钱的操作（java-tron 默认只保存这几种）。suicide 是合约自毁时把余额转给继承人。 */
     static final Set<String> TRANSFER_NOTES = Set.of("call", "create", "suicide",
             "withdrawExpireUnfreezeWhileSuiciding");
@@ -294,7 +297,10 @@ public final class BlockExtractor {
         return assetId;
     }
 
-    /** 回执日志：TRC20 Transfer 事件 → 转账；真 USDT 合约的黑名单事件 → 黑名单表；其余日志不关心。 */
+    /**
+     * 回执日志：TRC20 Transfer 事件 → 转账；真 USDT 合约的黑名单事件 → 黑名单表；
+     * 真 USDT 合约的其他事件（增发、销毁等，Approval 除外）→ 原样存，阶段 4 对账用；别的合约的其他日志不关心。
+     */
     private static void logs(Ctx ctx, List<Log> logs, List<Transfer> transfers, Relations rel, int[] problems) {
         for (int i = 0; i < logs.size(); i++) {
             Log log = logs.get(i);
@@ -305,8 +311,12 @@ public final class BlockExtractor {
             String topic0 = strip0x(topics.get(0)).toLowerCase(Locale.ROOT);
             if (TRANSFER_TOPIC.equals(topic0)) {
                 trc20Transfer(ctx, i, log, transfers, rel, problems);
-            } else if (BLACKLIST_TOPICS.containsKey(topic0) && KnownTokens.USDT.equals(lenientBase58(log.address()))) {
-                blacklistEvent(ctx, i, log, BLACKLIST_TOPICS.get(topic0), rel);
+            } else if (KnownTokens.USDT.equals(lenientBase58(log.address()))) {
+                if (BLACKLIST_TOPICS.containsKey(topic0)) {
+                    blacklistEvent(ctx, i, log, BLACKLIST_TOPICS.get(topic0), rel);
+                } else if (!APPROVAL_TOPIC.equals(topic0)) {
+                    rel.unparsedLogs.add(unparsed(ctx, i, log, UnparsedLog.Reason.USDT_OTHER));
+                }
             }
         }
     }
@@ -372,8 +382,9 @@ public final class BlockExtractor {
     }
 
     private static UnparsedLog unparsed(Ctx ctx, int i, Log log, UnparsedLog.Reason reason) {
+        String base58 = lenientBase58(log.address());
         return new UnparsedLog(ctx.blockNumber(), ctx.blockTimeMs(), ctx.txHash(), ctx.txIndex(), i, reason,
-                lenientBase58(log.address()), log.topics(), log.data() == null ? "" : log.data());
+                base58 != null ? base58 : log.address(), log.topics(), log.data() == null ? "" : log.data());
     }
 
     /**
@@ -438,12 +449,13 @@ public final class BlockExtractor {
             case AccountPermissionUpdateContract t -> null;
             case OtherContract t -> null;
         };
-        String rawParams = c instanceof OtherContract o && UNPARSED_TYPES_THAT_MOVE_VALUE.contains(o.type())
-                ? o.rawParameter() : null;
+        boolean schemeA = c instanceof OtherContract o && UNPARSED_TYPES_THAT_MOVE_VALUE.contains(o.type());
+        String rawParams = schemeA ? ((OtherContract) c).rawParameter() : null;
+        String rawReceipt = schemeA ? info.extraFieldsJson() : null;
         TransactionInfo.Resources r = info.resources();
         return new TxSummary(ctx.blockNumber(), ctx.blockTimeMs(), ctx.txHash(), ctx.txIndex(), c.type(),
                 lenientBase58(c.ownerAddress()), lenientBase58(target), success, tx.contractRet(),
-                info.feeSun(), r.energyUsageTotal(), r.energyFeeSun(), r.netUsage(), r.netFeeSun(), rawParams);
+                info.feeSun(), r.energyUsageTotal(), r.energyFeeSun(), r.netUsage(), r.netFeeSun(), rawParams, rawReceipt);
     }
 
     /** 转账里的地址必须存在且合法，否则这条数据有问题，宁可让整块失败重试，也不写残缺数据。 */

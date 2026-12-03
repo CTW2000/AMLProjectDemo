@@ -111,6 +111,28 @@ class RelationsExtractionTest {
                 "撤单会把挂单锁住的资产退回，也算动钱");
     }
 
+    /**
+     * 方案 A 的目的是「以后补解析只改代码，不用重新取数」。但这几种交易实际成交的数量只在回执里
+     * （比如 Bancor 实际换到多少），参数里只有投入和「最少要换到多少」。所以回执里的特有字段也原样存。
+     */
+    @Test
+    void receiptOnlyFieldsAreKeptForTypesThatMoveValue() throws Exception {
+        String bancor = "{\"owner_address\":\"" + A_HEX + "\",\"exchange_id\":7,\"token_id\":\"5f\",\"quant\":1000,\"expected\":1}";
+        String receipt = "[{\"id\":\"" + "ab".repeat(32) + "\",\"fee\":0,\"blockNumber\":" + BlockExtractorTest.BLOCK
+                + ",\"blockTimeStamp\":" + BlockExtractorTest.TIME + ",\"contractResult\":[\"\"],"
+                + "\"receipt\":{\"net_usage\":283},\"exchange_received_amount\":12345,\"exchange_id\":7}]";
+        TxSummary s = extractOne("ExchangeTransactionContract", bancor, "SUCCESS", receipt).transactions().get(0);
+        assertEquals(MAPPER.readTree("{\"exchange_received_amount\":12345,\"exchange_id\":7}"), MAPPER.readTree(s.rawReceipt()),
+                "只存回执里各类交易特有的字段，手续费、资源这些已经有列的不重复存");
+        assertEquals(283, s.netUsage());
+
+        String vote = "{\"owner_address\":\"" + A_HEX + "\",\"votes\":[{\"vote_address\":\"" + B_HEX + "\",\"vote_count\":1}]}";
+        assertNull(extractOne("VoteWitnessContract", vote, "SUCCESS", receipt).transactions().get(0).rawReceipt(),
+                "方案 A 以外的类型不存");
+        assertNull(extractOne("ExchangeTransactionContract", bancor, "SUCCESS").transactions().get(0).rawReceipt(),
+                "回执里没有特有字段时为 null");
+    }
+
     @Test
     void blacklistEventsOnlyFromTheRealUsdtContract() {
         Log real = new Log(USDT_HEX.substring(2), List.of(ADDED, topic(B_HEX)), "");
@@ -150,6 +172,38 @@ class RelationsExtractionTest {
         assertEquals(topic(B_HEX), u.data());
     }
 
+    /**
+     * 真 USDT 合约发出的其他事件（增发 Issue、销毁 Redeem 等）以前直接丢掉。增发不一定发 Transfer，
+     * 阶段 4 做 USDT 余额对账时要用，所以原样存。授权事件 Approval 量大，照旧不存；别的合约的未知事件也不存。
+     */
+    @Test
+    void otherEventsFromTheRealUsdtAreKeptRawButApprovalIsNot() {
+        String issueLike = "cb8241adb0c3fdb35b70c24ce35c5eb0c17af7431c99f827d44a445ca624176a";
+        Log usdtIssue = new Log(USDT_HEX.substring(2), List.of(issueLike), String.format("%064x", 1_000_000L));
+        Log usdtApproval = new Log(USDT_HEX.substring(2), List.of(BlockExtractor.APPROVAL_TOPIC, topic(A_HEX), topic(B_HEX)),
+                String.format("%064x", 5));
+        Log fakeIssue = new Log(FAKE_TOKEN_HEX.substring(2), List.of(issueLike), String.format("%064x", 1));
+        BlockExtractorTest.Builder b = new BlockExtractorTest.Builder();
+        b.tx("SUCCESS", callUsdt(), receipt(0, false, List.of(usdtIssue, usdtApproval, fakeIssue), List.of()));
+        BlockExtraction r = b.extract();
+        assertEquals(1, r.unparsedLogs().size());
+        UnparsedLog u = r.unparsedLogs().get(0);
+        assertEquals(UnparsedLog.Reason.USDT_OTHER, u.reason());
+        assertEquals(0, u.logIndex());
+        assertEquals(BlockExtractorTest.USDT, u.contract());
+        assertEquals(List.of(issueLike), u.topics());
+    }
+
+    /** 原样保存就要原样：合约地址转不成 Base58 时存节点给的原文，不存 null。 */
+    @Test
+    void unparsedLogKeepsTheRawAddressWhenItIsNotAValidAddress() {
+        Log weird = new Log("abcd", List.of(BlockExtractor.TRANSFER_TOPIC, topic(A_HEX), topic(B_HEX),
+                String.format("%064x", 7)), "");
+        BlockExtractorTest.Builder b = new BlockExtractorTest.Builder();
+        b.tx("SUCCESS", callUsdt(), receipt(0, false, List.of(weird), List.of()));
+        assertEquals("abcd", b.extract().unparsedLogs().get(0).contract());
+    }
+
     /** 问题 B：4 个 topic 的 Transfer 以前只计数，现在原样存；格式不对的也存，方便人工看。 */
     @Test
     void fourTopicAndMalformedTransferLogsAreStoredRaw() {
@@ -182,6 +236,11 @@ class RelationsExtractionTest {
 
     /** 拼一个只有一笔交易的块的节点 JSON，走一遍真实的解析流程。 */
     private static BlockExtraction extractOne(String type, String paramsJson, String ret) {
+        return extractOne(type, paramsJson, ret, null);
+    }
+
+    /** 同上，回执也用节点 JSON 给（receiptsJson 为 null 时用一个最简单的回执）。 */
+    private static BlockExtraction extractOne(String type, String paramsJson, String ret, String receiptsJson) {
         try {
             String tx = "{\"txID\":\"" + "ab".repeat(32) + "\",\"ret\":[{\"contractRet\":\"" + ret + "\"}],"
                     + "\"raw_data\":{\"contract\":[{\"type\":\"" + type + "\",\"parameter\":{\"value\":" + paramsJson
@@ -190,9 +249,11 @@ class RelationsExtractionTest {
                     + BlockExtractorTest.BLOCK + ",\"timestamp\":" + BlockExtractorTest.TIME + ",\"parentHash\":\""
                     + "ef".repeat(32) + "\"}},\"transactions\":[" + tx + "]}";
             Block b = HttpJsonParser.parseBlock(MAPPER.readTree(block)).orElseThrow();
-            TransactionInfo info = new TransactionInfo("ab".repeat(32), BlockExtractorTest.BLOCK, BlockExtractorTest.TIME,
-                    0, !"SUCCESS".equals(ret), null, null, List.of(), List.of());
-            return new BlockExtractor().extract(BlockWithReceipts.of(b, List.of(info)));
+            List<TransactionInfo> infos = receiptsJson != null
+                    ? HttpJsonParser.parseTransactionInfos(MAPPER.readTree(receiptsJson))
+                    : List.of(new TransactionInfo("ab".repeat(32), BlockExtractorTest.BLOCK, BlockExtractorTest.TIME,
+                            0, !"SUCCESS".equals(ret), null, null, List.of(), List.of()));
+            return new BlockExtractor().extract(BlockWithReceipts.of(b, infos));
         } catch (java.io.IOException e) {
             throw new AssertionError(e);
         }

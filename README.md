@@ -44,15 +44,21 @@ java -jar target/tron-collector.jar parse                     # 解析最新固�
 写进 ClickHouse（阶段 2）：先起一个 ClickHouse，再建表、入库、算日汇总。
 
 ```bash
-docker run -d --name ch -p 8123:8123 -e CLICKHOUSE_PASSWORD=<密码> clickhouse/clickhouse-server:26.8
+docker run -d --name ch -p 8123:8123 -e CLICKHOUSE_PASSWORD=<密码> -e TZ=Asia/Shanghai clickhouse/clickhouse-server:26.8
 # 在 config/local.properties 里填 clickhouse.password=<密码>
 java -jar target/tron-collector.jar schema                    # 建库建表（重复执行没有副作用）
 java -jar target/tron-collector.jar ingest --count 20         # 取最新 20 个固化块写进去（每块 2 次节点请求）
 java -jar target/tron-collector.jar rollup                    # 重算已写全的天的日汇总
 ```
 
-连 ClickHouse 的测试默认跳过；设置环境变量后会跑（每个测试用随机库名，测完删掉）：
+连 ClickHouse 的测试默认跳过（会打印一段提示）；写入纪律只有它们在测，改了 store 包就要设置环境变量跑一次
+（每个测试用随机库名，测完删掉）：
 `CLICKHOUSE_URL=http://localhost:8123 CLICKHOUSE_PASSWORD=<密码> mvn test`
+测试用的 ClickHouse 不能是 UTC 时区（上面命令里的 `TZ=Asia/Shanghai`），否则「按 UTC 切天」写错了也测不出来，
+有一条测试会直接失败提醒。
+
+入库后直接查 transfers、address_transfers 等明细表时，只看 blocks 里有的块：写到一半失败的块，
+明细可能已经在表里、但还没提交（下次写同一段块时会被清掉）。
 
 每个阶段做了什么、要懂的概念、怎么验证的、独立审查发现了什么，都整理在一份文档里：
 [AML 平台：阶段 0–1 汇总](https://claude.ai/artifact/RvyFhbWhUyQZzfuzw5vmnJ)（claude.ai 上的私有文档）。

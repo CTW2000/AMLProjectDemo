@@ -10,8 +10,11 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.Set;
+import java.util.SortedSet;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
@@ -33,6 +36,11 @@ import java.util.stream.Collectors;
  * 重试放在「批」这一层而不是 HTTP 这一层，是因为一条 INSERT 失败时可能已经部分提交，原样重发它会重复。
  *
  * <p>不变式：blocks 里有某个块 ⇒ 这个块的明细已经完整写入。
+ *
+ * <p><b>前提：同一个库同时只有一个写入者。</b>第 2 步分不清「上次失败的残留」和「另一个进程正在写的明细」。
+ * 两个进程同时写同一个块，一个清残留后崩溃、另一个照常提交，就会留下明细是空的已提交块，之后永远被跳过。
+ * 命令行入口用 {@link WriterLock} 保证这一点；在同一个进程里调用时，调用方自己保证各线程写的块不重叠。
+ * 万一还是坏了，{@link DailyRollup} 汇总前会按 tx_count、transfer_count 核对出来。
  */
 public final class ClickHouseWriter {
 
@@ -121,6 +129,38 @@ public final class ClickHouseWriter {
             return;
         }
         ch.delete("DELETE FROM " + table("blocks") + " WHERE block_number IN (" + list(blockNumbers) + ")");
+    }
+
+    /** 一次最多查多大的块号区间：结果整个放在内存里，100 万个块号约几十 MB。 */
+    static final long MAX_RANGE = 1_000_000;
+
+    /**
+     * [from, toExclusive) 里已提交的块号（不管哪个数据源写的），升序。阶段 3 续跑、找缺口用。
+     * 区间超过 {@link #MAX_RANGE} 时抛 IllegalArgumentException，请分段查。
+     */
+    public SortedSet<Long> committed(long from, long toExclusive) {
+        if (from < 0 || toExclusive < from) {
+            throw new IllegalArgumentException("区间不对: [" + from + ", " + toExclusive + ")");
+        }
+        if (toExclusive - from > MAX_RANGE) {
+            throw new IllegalArgumentException("一次最多查 " + MAX_RANGE + " 个块号，实际 " + (toExclusive - from) + "，请分段");
+        }
+        SortedSet<Long> out = new TreeSet<>();
+        if (from == toExclusive) {
+            return out;
+        }
+        // DISTINCT：撤销提交后重写的块，合并前可能有两行
+        for (JsonNode r : ch.query("SELECT DISTINCT block_number FROM " + table("blocks")
+                + " WHERE block_number >= " + from + " AND block_number < " + toExclusive)) {
+            out.add(r.get("block_number").asLong());
+        }
+        return out;
+    }
+
+    /** 已提交的最大块号；库里一个块都没有时为空。 */
+    public OptionalLong maxCommitted() {
+        JsonNode r = ch.query("SELECT maxOrNull(block_number) AS m FROM " + table("blocks")).get(0);
+        return r.get("m").isNull() ? OptionalLong.empty() : OptionalLong.of(r.get("m").asLong());
     }
 
     /** 块号 → 写入它的数据源。 */

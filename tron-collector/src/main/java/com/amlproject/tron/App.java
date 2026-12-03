@@ -16,6 +16,7 @@ import com.amlproject.tron.store.IngestCommand;
 import com.amlproject.tron.store.RollupCommand;
 import com.amlproject.tron.store.Schema;
 import com.amlproject.tron.store.StoreConfig;
+import com.amlproject.tron.store.WriterLock;
 
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -214,7 +215,7 @@ public final class App {
         }
     }
 
-    private static int runIngest(String[] args, PrintStream out) throws InterruptedException {
+    private static int runIngest(String[] args, PrintStream out) throws InterruptedException, java.io.IOException {
         Long block = null;
         int count = 1;
         int batch = 20;
@@ -244,11 +245,13 @@ public final class App {
                 return 1;
             }
             ClickHouseWriter writer = new ClickHouseWriter(ch, StoreConfig.sourceName(config));
-            return new IngestCommand(client, writer, out).run(block, count, batch, reingest) ? 0 : 1;
+            try (WriterLock lock = WriterLock.acquire(WriterLock.defaultDir(), ch.database())) {
+                return new IngestCommand(client, writer, out).run(block, count, batch, reingest) ? 0 : 1;
+            }
         }
     }
 
-    private static int runRollup(String[] args, PrintStream out) {
+    private static int runRollup(String[] args, PrintStream out) throws java.io.IOException {
         java.time.LocalDate day = null;
         int maxDays = 31;
         for (int i = 1; i < args.length; i++) {
@@ -274,7 +277,9 @@ public final class App {
         out.println("配置: " + config.localFileStatus());
         try (ClickHouseClient ch = new ClickHouseClient(StoreConfig.clickHouse(config))) {
             out.println("ClickHouse: " + ch.describe());
-            return new RollupCommand(new DailyRollup(ch), out).run(day, maxDays) ? 0 : 1;
+            try (WriterLock lock = WriterLock.acquire(WriterLock.defaultDir(), ch.database())) {
+                return new RollupCommand(new DailyRollup(ch), out).run(day, maxDays) ? 0 : 1;
+            }
         }
     }
 

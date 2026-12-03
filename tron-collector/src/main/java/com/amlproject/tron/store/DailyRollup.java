@@ -11,7 +11,8 @@ import java.util.List;
  *
  * <p>为什么不用计划初稿里的「物化视图实时累加」：物化视图在插入时就累加了，同一个块万一写了两次，
  * 明细表合并后会去重，汇总却已经加了两遍、再也减不回去（实测见阶段 2 文档）。
- * 改成「先删这一天，再从去重后的明细算这一天」，重跑多少次结果都一样。代价：汇总只有完整的天，当天的数据要直接查明细。
+ * 改成「从去重后的明细重算这一天，写入新结果后删掉这一天的旧结果」，重跑多少次结果都一样。
+ * 代价：汇总只有完整的天，当天的数据要直接查明细；重算的那一小会儿，不加 FINAL 的查询会同时看到新旧两份。
  *
  * <p>什么时候要重算：从没算过，或者这一天有块在上次计算开始之后才提交（换数据源重灌过）。
  * 计算时间取计算<b>开始</b>的时刻，用 ClickHouse 自己的时钟，和 blocks.ingested_at 是同一个钟。
@@ -60,7 +61,39 @@ public final class DailyRollup {
             return new Coverage(day, lo + 1, hi - 1, String.format("块 %,d – %,d 应有 %,d 个，只提交了 %,d 个",
                     lo + 1, hi - 1, expected, have));
         }
+        String broken = brokenBlocks(lo, hi);
+        if (broken != null) {
+            return new Coverage(day, lo + 1, hi - 1, broken);
+        }
         return new Coverage(day, lo + 1, hi - 1, null);
+    }
+
+    /**
+     * 核对提交标记说的是真话：每个已提交的块，transactions、transfers 里的行数（按排序键去重）要等于 blocks 里记的
+     * tx_count、transfer_count。对不上说明这个块被两个写入者撞坏了（或提交后明细被删），不能拿它汇总。
+     * 返回前几个坏块的说明；都对得上时返回 null。
+     */
+    private String brokenBlocks(long lo, long hi) {
+        String range = "block_number > " + lo + " AND block_number < " + hi;
+        List<JsonNode> bad = ch.query("SELECT b.block_number AS n, b.tx_count AS tx_expected, t.c AS tx_found,"
+                + " b.transfer_count AS tr_expected, f.c AS tr_found FROM"
+                + " (SELECT block_number, any(tx_count) AS tx_count, any(transfer_count) AS transfer_count FROM "
+                + t("blocks") + " WHERE " + range + " GROUP BY block_number) AS b"
+                + " LEFT JOIN (SELECT block_number, uniqExact(tx_index) AS c FROM " + t("transactions")
+                + " WHERE " + range + " GROUP BY block_number) AS t ON b.block_number = t.block_number"
+                + " LEFT JOIN (SELECT block_number, uniqExact(tx_index, transfer_type, log_index) AS c FROM "
+                + t("transfers") + " WHERE " + range + " GROUP BY block_number) AS f ON b.block_number = f.block_number"
+                + " WHERE b.tx_count != t.c OR b.transfer_count != f.c ORDER BY n LIMIT 5");
+        if (bad.isEmpty()) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder("有已提交的块明细对不上（可能被两个写入者同时写坏了，要用 --reingest 重写）：");
+        for (JsonNode r : bad) {
+            sb.append(String.format(" 块 %,d 交易应有 %d 行、实有 %d 行，转账应有 %d 行、实有 %d 行；",
+                    r.get("n").asLong(), r.get("tx_expected").asLong(), r.get("tx_found").asLong(),
+                    r.get("tr_expected").asLong(), r.get("tr_found").asLong()));
+        }
+        return sb.toString();
     }
 
     /** 重算一天。块没写全时抛 IllegalStateException，不写任何东西。 */
@@ -73,9 +106,9 @@ public final class DailyRollup {
         String computedAt = ch.query("SELECT toString(now64(3, 'UTC')) AS t").get(0).get("t").asText();
         String start = dayStart(day);
         String end = dayStart(day.plusDays(1));
-        if (ch.queryLong("SELECT count() FROM " + t("address_daily") + " WHERE day = '" + day + "'") > 0) {
-            ch.delete("DELETE FROM " + t("address_daily") + " WHERE day = '" + day + "'");
-        }
+        // 先写新的，再删旧的：INSERT 失败时旧结果原样留着，不会出现「这一天被删空、又不算过期」。
+        // FINAL：合并前同一笔转账可能有两行键相同的副本（客户端超时后服务端仍写完那条 INSERT），FINAL 让每个排序键只算一次。
+        // 代价是读的时候现场合并，按月分区要扫整个月；阶段 3 数据量上来后要实测耗时。
         ch.execute("INSERT INTO " + t("address_daily")
                 + " (address, token, day, in_count, out_count, in_amount_raw, out_amount_raw, counterparties,"
                 + " first_time, last_time, computed_at)"
@@ -87,6 +120,10 @@ public final class DailyRollup {
                 + " FROM " + t("address_transfers") + " FINAL"
                 + " WHERE block_time >= " + start + " AND block_time < " + end
                 + " GROUP BY address, token, day");
+        String older = "day = '" + day + "' AND computed_at < toDateTime64('" + computedAt + "', 3, 'UTC')";
+        if (ch.queryLong("SELECT count() FROM " + t("address_daily") + " WHERE " + older) > 0) {
+            ch.delete("DELETE FROM " + t("address_daily") + " WHERE " + older);
+        }
         long rows = ch.queryLong("SELECT count() FROM " + t("address_daily") + " WHERE day = '" + day + "'");
         ch.execute("INSERT INTO " + t("rollup_log") + " (day, computed_at, first_block, last_block, rows_written)"
                 + " VALUES ('" + day + "', toDateTime64('" + computedAt + "', 3, 'UTC'), " + c.firstBlock() + ", "

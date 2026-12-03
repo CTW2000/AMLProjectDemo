@@ -16,6 +16,9 @@ import java.util.List;
  * @param internalTransactions 内部交易：合约执行中的调用和资金移动，按 note 区分。节点没开启 vm.saveInternalTx 时永远为空，
  *                             所以空列表不一定代表「没有内部转账」，见 {@link com.amlproject.tron.node.HistoryCoverage}
  * @param resources            这笔交易消耗的能量和带宽
+ * @param extraFieldsJson      回执里各类交易特有的字段（JSON 对象文本），比如 Bancor 实际换到的数量
+ *                             exchange_received_amount、领奖励的 withdraw_amount；没有时为 null。
+ *                             上面已经单独解析的通用字段（手续费、资源、日志、内部交易等）不在里面
  */
 public record TransactionInfo(
         String txId,
@@ -27,12 +30,21 @@ public record TransactionInfo(
         String contractAddress,
         List<Log> logs,
         List<InternalTransaction> internalTransactions,
-        Resources resources) {
+        Resources resources,
+        String extraFieldsJson) {
 
     public TransactionInfo {
         logs = List.copyOf(logs);
         internalTransactions = List.copyOf(internalTransactions);
         resources = resources == null ? Resources.NONE : resources;
+    }
+
+    /** 没有特有字段时用。 */
+    public TransactionInfo(String txId, long blockNumber, long blockTimestampMs, long feeSun, boolean failed,
+                           String receiptResult, String contractAddress, List<Log> logs,
+                           List<InternalTransaction> internalTransactions, Resources resources) {
+        this(txId, blockNumber, blockTimestampMs, feeSun, failed, receiptResult, contractAddress, logs,
+                internalTransactions, resources, null);
     }
 
     /** 不关心资源消耗时用（测试里常用）。 */
