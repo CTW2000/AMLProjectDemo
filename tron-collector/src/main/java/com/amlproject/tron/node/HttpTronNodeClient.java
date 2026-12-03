@@ -15,9 +15,12 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -156,6 +159,8 @@ public final class HttpTronNodeClient implements TronNodeClient {
     /** 确认数模式下，目前已知的最高「已最终」块号；-1 表示还没查过。 */
     private final AtomicLong knownFinalBlock = new AtomicLong(-1);
     private final HistoryCoverage coverage;
+    /** 节点地址里、请求头里的秘密（Key），服务商的报错文字进异常信息和日志之前要先抹掉。见 {@link #safe}。 */
+    private final List<String> secrets;
 
     public HttpTronNodeClient(Settings settings) {
         this(settings, HistoryCoverage.FULL);
@@ -165,6 +170,7 @@ public final class HttpTronNodeClient implements TronNodeClient {
     public HttpTronNodeClient(Settings settings, HistoryCoverage coverage) {
         this.settings = settings;
         this.coverage = coverage;
+        this.secrets = secretsIn(settings);
         boolean bySolidity = settings.finality() == Finality.SOLIDITY;
         this.dataUrl = bySolidity ? settings.solidityNodeUrl() : settings.fullNodeUrl();
         this.dataPrefix = bySolidity ? "/walletsolidity" : "/wallet";
@@ -186,7 +192,7 @@ public final class HttpTronNodeClient implements TronNodeClient {
         }
         JsonNode node = post(settings.solidityNodeUrl(), "/walletsolidity/getnowblock", "{}");
         return HttpJsonParser.parseBlock(node)
-                .orElseThrow(() -> new NodeException("getnowblock 没有返回区块: " + snippet(node.toString())))
+                .orElseThrow(() -> new NodeException("getnowblock 没有返回区块: " + safe(node.toString())))
                 .number();
     }
 
@@ -210,7 +216,7 @@ public final class HttpTronNodeClient implements TronNodeClient {
     public long latestBlockNumber() {
         JsonNode node = post(settings.fullNodeUrl(), "/wallet/getnowblock", "{}");
         return HttpJsonParser.parseBlock(node)
-                .orElseThrow(() -> new NodeException("getnowblock 没有返回区块: " + snippet(node.toString())))
+                .orElseThrow(() -> new NodeException("getnowblock 没有返回区块: " + safe(node.toString())))
                 .number();
     }
 
@@ -375,25 +381,25 @@ public final class HttpTronNodeClient implements TronNodeClient {
                         node = mapper.readTree(resp.body());
                     } catch (IOException e) {
                         // 200 但不是合法 JSON：多半是响应被截断，值得重试
-                        throw new IOException("响应不是合法 JSON: " + snippet(bodyText), e);
+                        throw new IOException("响应不是合法 JSON: " + safe(bodyText), e);
                     }
                     if (node == null || node.isMissingNode()) {
                         throw new IOException("响应为空");
                     }
                     if (node.isObject() && node.has("Error")) {
                         // java-tron 对参数错误会返回 200 + {"Error": "..."}，重试没有意义
-                        throw new NodeException(path + " 返回错误: " + snippet(node.path("Error").asText()));
+                        throw new NodeException(path + " 返回错误: " + safe(node.path("Error").asText()));
                     }
                     return node;
                 }
-                lastError = "HTTP " + code + " " + snippet(bodyText);
+                lastError = "HTTP " + code + " " + safe(bodyText);
                 if (!isRetryable(code)) {
                     throw new NodeException(path + " 请求失败: " + lastError + hintFor(code));
                 }
                 rateLimited = code == 429 || code == 403;
                 retryAfter = parseRetryAfter(resp);
             } catch (IOException e) {
-                lastError = describe(e);
+                lastError = safe(describe(e));
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new NodeException("等待节点响应时被中断", e);
@@ -490,8 +496,55 @@ public final class HttpTronNodeClient implements TronNodeClient {
     }
 
     /**
-     * 把异常链拼成一句话。JDK 的网络异常经常 getMessage() 为 null（例如 ConnectException），
-     * 真正的原因（域名解析失败、连接被拒、代理拒绝）藏在 cause 里。
+     * 服务商响应里的文字（报错内容、响应体、网络异常信息）要拼进异常信息或日志时，一律经过这里：
+     * 先把 {@link #secrets} 换成 {@code ***}，再压成一行、截断。顺序不能反：先截断的话，跨过截断处的 Key
+     * 只剩半截，匹配不上，会原样漏出去。
+     *
+     * <p>为什么需要：有的服务商（实测 ZAN）报错时把收到的请求路径原样放进响应，而 Key 就写在路径里。
+     * {@link #redact} 只管我们自己打印的地址，管不到服务商回显的。
+     */
+    private String safe(String serverText) {
+        String t = serverText == null ? "" : serverText;
+        for (String secret : secrets) {
+            t = t.replace(secret, "***");
+        }
+        return snippet(t);
+    }
+
+    /**
+     * 哪些字符串算秘密：两个节点地址的路径和参数整段；其中长度至少 16 的单段（Key 一般是 32 位以上，
+     * 单独列出来，是为了服务商把路径转义成 {@code \/} 或编码成 {@code %2F} 时也能认出来）；请求头里的 API Key。
+     * 长的排在前面，先整段替换，再替换单段。
+     */
+    static List<String> secretsIn(Settings settings) {
+        Set<String> found = new HashSet<>();
+        for (String url : List.of(settings.fullNodeUrl(), settings.solidityNodeUrl())) {
+            URI u = URI.create(url);
+            String path = u.getRawPath() == null ? "" : u.getRawPath();
+            if (!path.isEmpty() && !path.equals("/")) {
+                found.add(path);
+            }
+            if (u.getRawQuery() != null) {
+                found.add(u.getRawQuery());
+            }
+            String parts = path + "&" + (u.getRawQuery() == null ? "" : u.getRawQuery());
+            for (String part : parts.split("[/&=]")) {
+                if (part.length() >= 16) {
+                    found.add(part);
+                }
+            }
+        }
+        if (settings.apiKey() != null && !settings.apiKey().isBlank()) {
+            found.add(settings.apiKey());
+        }
+        List<String> sorted = new ArrayList<>(found);
+        sorted.sort(Comparator.comparingInt(String::length).reversed());
+        return List.copyOf(sorted);
+    }
+
+    /**
+     * 把异常链拼成一句话（不截断，由 {@link #safe} 统一隐藏 Key 后再截断）。JDK 的网络异常经常 getMessage() 为 null
+     * （例如 ConnectException），真正的原因（域名解析失败、连接被拒、代理拒绝）藏在 cause 里。
      */
     static String describe(Throwable e) {
         StringBuilder sb = new StringBuilder();
@@ -502,13 +555,13 @@ public final class HttpTronNodeClient implements TronNodeClient {
             }
             sb.append(t.getClass().getSimpleName());
             if (t.getMessage() != null) {
-                sb.append(": ").append(snippet(t.getMessage()));
+                sb.append(": ").append(t.getMessage());
             }
         }
         return sb.toString();
     }
 
-    static String snippet(String s) {
+    private static String snippet(String s) {
         if (s == null) {
             return "";
         }

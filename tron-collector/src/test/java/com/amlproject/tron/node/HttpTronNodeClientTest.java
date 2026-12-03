@@ -1,11 +1,15 @@
 package com.amlproject.tron.node;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.amlproject.tron.node.model.Block;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -447,5 +451,130 @@ class HttpTronNodeClientTest {
             assertTrue(e.getMessage().contains("node.http.finality=confirmations"), e.getMessage());
         }
         assertEquals(1, seen.size(), "404 不应重试");
+    }
+
+    // ---- 服务商在报错里回显带 Key 的地址时，Key 不能进异常信息和日志 ----
+    // 实测 ZAN：请求体解析失败时回 HTTP 200 + {"status":200,"error":"param error…","path":"/node/v1/tron/mainnet/<Key>/…"}。
+
+    private static final String KEY = "0123456789abcdef0123456789abcdef";
+    private static final String KEY_PATH = "/node/v1/tron/mainnet/" + KEY;
+
+    /** Key 写在地址路径里的客户端（ZAN 的写法）。 */
+    private HttpTronNodeClient keyInPathClient(int maxAttempts) {
+        String url = baseUrl + KEY_PATH;
+        return new HttpTronNodeClient(new HttpTronNodeClient.Settings(url, url, null, "TRON-PRO-API-KEY",
+                Duration.ofSeconds(2), Duration.ofSeconds(5), maxAttempts, 1000, Duration.ofMillis(200)));
+    }
+
+    /** ZAN 那种报错：把收到的请求路径原样放进响应。 */
+    private static String zanStyleError(String path) {
+        return "{\"timestamp\":\"2026-12-03T02:14:22Z\",\"status\":200,"
+                + "\"error\":\"param error; failed to parse request body\",\"path\":\"" + path + "\"}";
+    }
+
+    private static ListAppender<ILoggingEvent> captureLogs() {
+        ListAppender<ILoggingEvent> app = new ListAppender<>();
+        app.start();
+        ((Logger) LoggerFactory.getLogger(HttpTronNodeClient.class)).addAppender(app);
+        return app;
+    }
+
+    private static void releaseLogs(ListAppender<ILoggingEvent> app) {
+        ((Logger) LoggerFactory.getLogger(HttpTronNodeClient.class)).detachAppender(app);
+    }
+
+    private static void assertNoKey(String text) {
+        assertFalse(text.contains(KEY), "Key 不应出现在这里：" + text);
+        // 截断不能把 Key 切成两半、留下前一半
+        assertFalse(text.contains(KEY.substring(0, 12)), "Key 的前一部分也不应出现：" + text);
+    }
+
+    @Test
+    void keyEchoedInErrorBodiesIsHiddenInExceptionsAndLogs() {
+        String block = KEY_PATH + "/walletsolidity/getblockbynum";
+        String infos = KEY_PATH + "/walletsolidity/gettransactioninfobyblocknum";
+        reply(block, Reply.error(404, "Cannot POST " + block));
+        reply(infos, Reply.error(503, "{\"message\":\"upstream unavailable: " + infos + "\"}"),
+                Reply.error(503, "{\"message\":\"upstream unavailable: " + infos + "\"}"));
+        ListAppender<ILoggingEvent> logs = captureLogs();
+        try (var c = keyInPathClient(2)) {
+            NodeException notFound = assertThrows(NodeException.class, () -> c.getBlock(1));
+            assertNoKey(notFound.getMessage());
+            assertTrue(notFound.getMessage().contains("/walletsolidity/getblockbynum"),
+                    "隐藏 Key 之后，接口名还要留着，方便排查：" + notFound.getMessage());
+            NodeException busy = assertThrows(NodeException.class, () -> c.getTransactionInfos(1));
+            assertNoKey(busy.getMessage());
+            assertEquals(1, logs.list.size(), "503 重试前应写 1 条 WARN");
+            logs.list.forEach(ev -> assertNoKey(ev.getFormattedMessage()));
+        } finally {
+            releaseLogs(logs);
+        }
+    }
+
+    @Test
+    void keyEchoedInA200ResponseIsHiddenInExceptionsAndLogs() {
+        String block = KEY_PATH + "/walletsolidity/getblockbynum";
+        reply(block, Reply.ok("Cannot POST " + block), Reply.ok("Cannot POST " + block),
+                Reply.ok("{\"Error\":\"class java.lang.IllegalArgumentException : bad path " + block + "\"}"));
+        ListAppender<ILoggingEvent> logs = captureLogs();
+        try (var c = keyInPathClient(2)) {
+            NodeException notJson = assertThrows(NodeException.class, () -> c.getBlock(1));
+            assertNoKey(notJson.getMessage());
+            NodeException error = assertThrows(NodeException.class, () -> c.getBlock(1));
+            assertNoKey(error.getMessage());
+            logs.list.forEach(ev -> assertNoKey(ev.getFormattedMessage()));
+        } finally {
+            releaseLogs(logs);
+        }
+    }
+
+    @Test
+    void keyEchoedInAnUnexpectedJsonObjectIsHidden() {
+        String now = KEY_PATH + "/walletsolidity/getnowblock";
+        String infos = KEY_PATH + "/walletsolidity/gettransactioninfobyblocknum";
+        reply(now, Reply.ok(zanStyleError(now)));
+        reply(infos, Reply.ok(zanStyleError(infos)));
+        try (var c = keyInPathClient(1)) {
+            NodeException nowBlock = assertThrows(NodeException.class, c::latestSolidifiedBlockNumber);
+            assertNoKey(nowBlock.getMessage());
+            NodeException receipts = assertThrows(NodeException.class, () -> c.getTransactionInfos(1));
+            assertNoKey(receipts.getMessage());
+            assertTrue(receipts.getMessage().contains("[error, path, status, timestamp]"),
+                    "不带内容，但要说清返回了什么形状，方便排查：" + receipts.getMessage());
+        }
+    }
+
+    @Test
+    void keyIsHiddenEvenWhenTheServerEscapesOrEncodesThePath() {
+        String block = KEY_PATH + "/walletsolidity/getblockbynum";
+        String jsonEscaped = block.replace("/", "\\/");
+        String percentEncoded = block.replace("/", "%2F");
+        reply(block, Reply.error(400, "{\"path\":\"" + jsonEscaped + "\"}"), Reply.error(400, "bad request: " + percentEncoded));
+        try (var c = keyInPathClient(1)) {
+            assertNoKey(assertThrows(NodeException.class, () -> c.getBlock(1)).getMessage());
+            assertNoKey(assertThrows(NodeException.class, () -> c.getBlock(1)).getMessage());
+        }
+    }
+
+    @Test
+    void keyIsHiddenWhenItSitsWhereTheMessageIsCutOff() {
+        String block = KEY_PATH + "/walletsolidity/getblockbynum";
+        // 让 Key 正好跨过 300 字的截断处（Key 从第 286 个字开始，截断后还剩 14 个字）：
+        // 先截断再隐藏的话，留下的半截 Key 匹配不上，会原样漏出去
+        String padding = "x".repeat(263);
+        reply(block, Reply.error(400, padding + " " + block));
+        try (var c = keyInPathClient(1)) {
+            assertNoKey(assertThrows(NodeException.class, () -> c.getBlock(1)).getMessage());
+        }
+    }
+
+    @Test
+    void headerApiKeyEchoedByTheServerIsHidden() {
+        String headerKey = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
+        reply("/walletsolidity/getblockbynum", Reply.error(400, "{\"error\":\"invalid key " + headerKey + "\"}"));
+        try (var c = client(headerKey, 1)) {
+            NodeException e = assertThrows(NodeException.class, () -> c.getBlock(1));
+            assertFalse(e.getMessage().contains(headerKey), e.getMessage());
+        }
     }
 }

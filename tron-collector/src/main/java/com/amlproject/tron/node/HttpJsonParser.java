@@ -20,6 +20,7 @@ import com.amlproject.tron.node.model.contract.UnfreezeBalanceV2Contract;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 
@@ -130,6 +131,20 @@ public final class HttpJsonParser {
         }
     }
 
+    /** 一个 JSON 值的形状，例如「对象，字段 [error, path, status, timestamp]」，不含任何值。 */
+    static String shapeOf(JsonNode node) {
+        if (node == null || node.isMissingNode()) {
+            return "空";
+        }
+        if (!node.isObject()) {
+            return node.getNodeType().name();
+        }
+        List<String> names = new ArrayList<>();
+        node.fieldNames().forEachRemaining(n -> names.add(n.length() <= 40 ? n : n.substring(0, 40) + "…"));
+        Collections.sort(names);
+        return "对象，字段 " + (names.size() <= 10 ? names : names.subList(0, 10) + " 等 " + names.size() + " 个");
+    }
+
     /**
      * 解析 gettransactioninfobyblocknum 的返回：一个数组。没有回执时节点返回 [] 或 {}。
      *
@@ -143,8 +158,8 @@ public final class HttpJsonParser {
             return list;
         }
         if (node == null || !node.isArray()) {
-            throw new NodeException("回执接口返回了意外的格式: "
-                    + HttpTronNodeClient.snippet(String.valueOf(node)));
+            // 只说形状（类型和字段名），不带内容：内容来自服务商，可能回显了带 Key 的请求地址
+            throw new NodeException("回执接口返回了意外的格式: " + shapeOf(node));
         }
         for (JsonNode info : node) {
             list.add(parseTransactionInfo(info));
