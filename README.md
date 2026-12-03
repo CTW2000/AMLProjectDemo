@@ -11,7 +11,7 @@
 ## 目录
 
 ```
-tron-collector/     第一层的采集程序（Java 21 + Maven）
+tron-collector/     第一层的采集程序（Java 25 + Maven）
   src/main/java/    程序代码
   src/test/java/    单元测试
   config/           本地配置模板（你的 API Key 放这里，不提交）
@@ -31,7 +31,7 @@ tron-collector/     第一层的采集程序（Java 21 + Maven）
 
 ## 快速开始
 
-需要：JDK 21、Maven 3.9+。
+需要：JDK 25、Maven 3.9.12 以上（更早的 3.9 在 JDK 25 上会多打印一条 sun.misc.Unsafe 警告，不影响结果）。
 
 ```bash
 cd tron-collector
