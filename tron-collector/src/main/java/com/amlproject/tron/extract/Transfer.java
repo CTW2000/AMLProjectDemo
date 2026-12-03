@@ -13,7 +13,7 @@ import java.math.BigInteger;
  * @param txHash      交易哈希
  * @param txIndex     交易在块中的序号
  * @param logIndex    同一笔交易里的第几条：TRX/TRC10 主转账为 -1；TRC20 为事件日志在回执里的序号；
- *                    内部交易为该交易里「带金额的内部转账」的顺序号（一条内部交易同时转 TRX 和 TRC10 时算两条）
+ *                    内部交易为该交易里全部内部交易金额的流水号（被回滚的、金额为 0 的也占号，见 BlockExtractor）
  * @param type        转账类型
  * @param token       币种：TRX 为 "TRX"；TRC10 为代币 ID（如 "1002000"）；TRC20 为合约地址（Base58）
  * @param fromAddress 付款方（Base58）

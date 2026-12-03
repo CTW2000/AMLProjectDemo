@@ -257,8 +257,9 @@ class BlockExtractorTest {
         b.tx("SUCCESS", callUsdt(), receipt(0, false, List.of(), internals));
         List<Transfer> ts = b.extract().transfers();
         assertEquals(3, ts.size(), "被回滚的和金额为 0 的不算");
-        assertEquals(List.of(0, 30, 31), ts.stream().map(Transfer::logIndex).toList(),
-                "编号 = 原始下标 × 10 + 金额序号，跳过的条目不影响后面的编号");
+        assertEquals(List.of(0, 3, 4), ts.stream().map(Transfer::logIndex).toList(),
+                "编号 = 这笔交易里全部内部交易金额（含被回滚的、金额为 0 的）的流水号，跳过的条目照样占号，"
+                        + "以后过滤规则变了，编号也不变");
         assertTrue(ts.stream().allMatch(t -> t.type() == TransferType.INTERNAL));
         assertEquals(USDT, ts.get(0).fromAddress());
         assertEquals(B, ts.get(0).toAddress());
@@ -376,5 +377,26 @@ class BlockExtractorTest {
         b.ok(new TransferContract(A_HEX, null, 1));
         IllegalStateException e = assertThrows(IllegalStateException.class, b::extract);
         assertTrue(e.getMessage().contains("收款人"), e.getMessage());
+    }
+
+    @Test
+    void aSelfDestructCarryingManyTrc10KindsIsParsedNotFailed() {
+        // 合约自毁时，节点把它持有的每种 TRC10 都列进同一条 suicide 内部交易。以前编号用「下标 × 10 + 金额序号」，
+        // 超过 10 个金额就整块失败：任何人花几十 TRX 造一个这样的合约，就能让采集卡在这一块
+        List<CallValue> values = new java.util.ArrayList<>();
+        values.add(new CallValue(1_000, null));
+        for (int k = 0; k < 11; k++) {
+            values.add(new CallValue(100 + k, String.valueOf(1_000_001 + k)));
+        }
+        List<InternalTransaction> internals = List.of(
+                new InternalTransaction("i0", USDT_HEX, B_HEX, List.of(new CallValue(7, null)), "call", false),
+                new InternalTransaction("i1", USDT_HEX, A_HEX, values, "suicide", false),
+                new InternalTransaction("i2", USDT_HEX, B_HEX, List.of(new CallValue(8, null)), "call", false));
+        Builder b = new Builder();
+        b.tx("SUCCESS", callUsdt(), receipt(0, false, List.of(), internals));
+        List<Transfer> ts = b.extract().transfers();
+        assertEquals(14, ts.size(), "1 + 1 条 TRX + 11 种 TRC10 + 1，一条都不能少");
+        assertEquals(14, ts.stream().map(Transfer::logIndex).distinct().count(), "编号不能重复，否则写库去重时会吞掉转账");
+        assertEquals(13, ts.get(ts.size() - 1).logIndex(), "自毁之后那条内部交易接着编号");
     }
 }

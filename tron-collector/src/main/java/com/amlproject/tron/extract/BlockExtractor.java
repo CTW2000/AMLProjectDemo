@@ -262,13 +262,18 @@ public final class BlockExtractor {
     }
 
     /**
-     * 内部转账。log_index = 这条内部交易在回执 internal_transactions 里的下标 × 10 + 金额序号（同一条内部交易可以同时转
-     * TRX 和 TRC10）。用原始下标而不是「过滤后的顺序号」，这样以后过滤规则变了，同一条内部交易的编号也不变。
+     * 内部转账。log_index = 这笔交易里全部内部交易金额的流水号：按回执 internal_transactions 的顺序，把每条内部交易的
+     * 每个金额（同一条可以同时转 TRX 和多种 TRC10）依次编号，被回滚的、金额为 0 的、不算转账的也照样占号。
+     * 这样以后过滤规则变了，同一笔金额的编号也不变；而且没有上限：合约自毁时会把它持有的每种 TRC10 都列进
+     * 同一条内部交易，以前用「下标 × 10 + 金额序号」，超过 10 种就只能整块报错。
      */
     private static void internalTransfers(Ctx ctx, List<InternalTransaction> internals, List<Transfer> out,
                                           Map<String, Integer> nonTransfer) {
+        int firstNumber = 0;
         for (int i = 0; i < internals.size(); i++) {
             InternalTransaction it = internals.get(i);
+            int base = firstNumber;
+            firstNumber += it.callValues().size(); // 先占号，下面任何 continue 都不影响后面的编号
             if (it.rejected()) {
                 continue;
             }
@@ -286,9 +291,6 @@ public final class BlockExtractor {
                 throw new IllegalStateException(ctx.where() + "：第 " + i + " 条内部交易的类型「" + note
                         + "」不认识，又带着金额，不知道是不是转账。宁可整块失败也不猜");
             }
-            if (values.size() > 10) {
-                throw new IllegalStateException(ctx.where() + "：第 " + i + " 条内部交易带了 " + values.size() + " 种币，超出编号范围");
-            }
             for (int j = 0; j < values.size(); j++) {
                 CallValue cv = values.get(j);
                 if (cv.amount() < 0) {
@@ -298,7 +300,7 @@ public final class BlockExtractor {
                     continue;
                 }
                 String token = (cv.tokenId() == null || cv.tokenId().isEmpty()) ? Transfer.TRX : trc10Id(cv.tokenId(), ctx);
-                out.add(ctx.transfer(i * 10 + j, TransferType.INTERNAL, token,
+                out.add(ctx.transfer(base + j, TransferType.INTERNAL, token,
                         required(it.callerAddress(), "内部交易发起方", ctx),
                         required(it.transferToAddress(), "内部交易接收方", ctx),
                         BigInteger.valueOf(cv.amount())));
