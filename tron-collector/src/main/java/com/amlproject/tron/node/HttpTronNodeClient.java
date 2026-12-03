@@ -193,11 +193,19 @@ public final class HttpTronNodeClient implements TronNodeClient {
             // 服务商背后是多台节点，链头高度会略有差异；已经确认过的高度不会因为碰到一台落后的节点而倒退
             return knownFinalBlock.accumulateAndGet(finalBlock, Math::max);
         }
+        return latestSolidifiedBlock().number();
+    }
+
+    /** 固化模式下 getnowblock 返回的就是整个最新固化块（含交易），一次请求拿到块号和块。 */
+    @Override
+    public Block latestSolidifiedBlock() {
+        if (settings.finality() == Finality.CONFIRMATIONS) {
+            return TronNodeClient.super.latestSolidifiedBlock();
+        }
         JsonNode node = post(settings.solidityNodeUrl(), "/walletsolidity/getnowblock", "{}",
                 HttpJsonParser::isBlockOrEmpty);
         return HttpJsonParser.parseBlock(node)
-                .orElseThrow(() -> new NodeException("getnowblock 没有返回区块: " + safe(node.toString())))
-                .number();
+                .orElseThrow(() -> new NodeException("getnowblock 没有返回区块: " + safe(node.toString())));
     }
 
     /**

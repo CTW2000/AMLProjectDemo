@@ -457,6 +457,29 @@ class HttpTronNodeClientTest {
     }
 
     @Test
+    void latestSolidifiedBlockIsOneRequestAndKeepsTheTransactions() throws IOException {
+        // 固化模式下 getnowblock 返回的就是整个块：sync 跟块时用它省掉一次 getblockbynum
+        reply("/walletsolidity/getnowblock", Reply.ok(fixture("block-two-txs.json")));
+        try (var c = client(null, 3)) {
+            Block b = c.latestSolidifiedBlock();
+            assertEquals(78124999L, b.number());
+            assertEquals(2, b.transactions().size(), "交易要原样带回来，否则回执对不上");
+            assertEquals(1, c.requestCount());
+        }
+        assertEquals(List.of("/walletsolidity/getnowblock"), seen.stream().map(Seen::path).toList());
+    }
+
+    @Test
+    void confirmationsModeLatestBlockAsksTheHeadThenFetchesTheBlock() throws IOException {
+        reply("/wallet/getnowblock", Reply.ok(nowBlock(78125019)));
+        reply("/wallet/getblockbynum", Reply.ok(fixture("block-two-txs.json")));
+        try (var c = confirmationsClient()) {
+            assertEquals(78124999L, c.latestSolidifiedBlock().number(), "链头 − 20 个确认，再取那个块");
+        }
+        assertEquals(List.of("/wallet/getnowblock", "/wallet/getblockbynum"), seen.stream().map(Seen::path).toList());
+    }
+
+    @Test
     void confirmationsModeTreatsRecentBlocksAsNotYetAvailable() {
         reply("/wallet/getnowblock", Reply.ok(nowBlock(1000)), Reply.ok(nowBlock(1000)), Reply.ok(nowBlock(1000)));
         try (var c = confirmationsClient()) {

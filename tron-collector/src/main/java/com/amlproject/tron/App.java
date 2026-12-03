@@ -17,6 +17,7 @@ import com.amlproject.tron.store.RollupCommand;
 import com.amlproject.tron.store.Schema;
 import com.amlproject.tron.store.StoreConfig;
 import com.amlproject.tron.store.WriterLock;
+import com.amlproject.tron.sync.SyncCommand;
 
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
@@ -35,6 +36,7 @@ import java.nio.charset.StandardCharsets;
  *   java -jar target/tron-collector.jar schema                 在 ClickHouse 里建库建表
  *   java -jar target/tron-collector.jar ingest --count 20      取最新 20 个固化块，解析后写进 ClickHouse
  *   java -jar target/tron-collector.jar rollup                 重算已写全的天的日汇总
+ *   java -jar target/tron-collector.jar sync                   持续跟新块写库，空闲时按额度回填（阶段 3）
  * </pre>
  */
 public final class App {
@@ -57,6 +59,7 @@ public final class App {
                 case "schema" -> runSchema(args, out);
                 case "ingest" -> runIngest(args, out);
                 case "rollup" -> runRollup(args, out);
+                case "sync" -> SyncCommand.run(args, out);
                 default -> {
                     out.println("未知命令: " + args[0]);
                     printUsage(out);
@@ -333,6 +336,12 @@ public final class App {
                   rollup             重算日汇总 address_daily（只算块已全部入库的天，按 UTC 划分）
                     --day <日期>     只算这一天，如 2026-12-01
                     --max-days <数量> 不指定 --day 时，一次最多算几天（默认 31）
+                  sync               持续跟新块写库，空闲时按每日额度从新往旧回填历史。Ctrl-C 停（等这一批写完）
+                    --backfill-last <块数>  同时回填跟块起点之前的最近多少块（每天约 28,800 块）
+                    --backfill-from <块号>  同时回填从这个块到跟块起点
+                    --no-backfill    不回填（覆盖配置 sync.backfill.*）
+                    --dry-run        只取数据、解析，不写库：检查数据源、节奏和额度
+                    --max-minutes <分钟>  跑这么久后自己停
 
                 配置: 默认值见 src/main/resources/application.properties，
                       API Key、ClickHouse 密码写在 config/local.properties（从 config/local.properties.example 复制）

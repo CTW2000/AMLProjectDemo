@@ -25,6 +25,18 @@ public interface TronNodeClient extends AutoCloseable {
     long latestSolidifiedBlockNumber();
 
     /**
+     * 最新固化块本身（含全部交易）。sync 跟新块时每次轮询都调它。
+     *
+     * <p>默认实现先查块号、再取块，要 2 次请求。HTTP 固化模式下 getnowblock 本来就返回整个块，
+     * {@link HttpTronNodeClient} 覆盖成 1 次请求：跟块时每个新块省一次请求（每天约 2.9 万次）。
+     */
+    default Block latestSolidifiedBlock() {
+        long n = latestSolidifiedBlockNumber();
+        return getBlock(n).orElseThrow(() ->
+                new IncompleteDataException("节点说最新固化块是 " + n + "，取这个块却没有（服务商后端节点高度不一致），稍后再取"));
+    }
+
+    /**
      * 最新块（还没固化）的块号。只用于监控「固化块落后链头多少」，不能用来入库，
      * 因为未固化的块在链重组时可能被撤销。
      */
