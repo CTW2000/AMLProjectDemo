@@ -13,10 +13,9 @@ import java.util.concurrent.TimeUnit;
  * sync 命令：持续跟新块，空闲时按额度回填。Ctrl-C 会等当前这一批写完再退出。
  *
  * <pre>
- *   sync                          跟新块；回填按配置 sync.backfill.*（默认不回填）
- *   sync --backfill-last 28800    同时回填跟块起点之前的最近 28,800 块（约 1 天）
- *   sync --backfill-from 88000000 同时回填 [88,000,000, 跟块起点)
- *   sync --no-backfill            不回填（覆盖配置）
+ *   sync                          跟新块；空闲时按额度补库里已有范围内的缺口（从库里最小的块到跟块起点）
+ *   sync --backfill-from 88000000 回填往下补到 88,000,000（覆盖配置 sync.backfill.from-block）
+ *   sync --no-backfill            这次不回填
  *   sync --dry-run                只取数据、解析，不写库（检查数据源、节奏、额度用）
  *   sync --max-minutes 10         跑 10 分钟后自己停（验证用）
  * </pre>
@@ -24,41 +23,38 @@ import java.util.concurrent.TimeUnit;
 public final class SyncCommand {
 
     /** 命令行参数解析后的选项。 */
-    record Options(boolean dryRun, long backfillFrom, long backfillLast, boolean noBackfill, Long maxMinutes) {
+    record Options(boolean dryRun, long backfillFrom, boolean noBackfill, Long maxMinutes) {
     }
 
     static Options parse(String[] args) {
         boolean dryRun = false;
         boolean noBackfill = false;
         long from = -1;
-        long last = -1;
         Long maxMinutes = null;
         for (int i = 1; i < args.length; i++) {
             switch (args[i]) {
                 case "--dry-run" -> dryRun = true;
                 case "--no-backfill" -> noBackfill = true;
                 case "--backfill-from" -> from = number(args, ++i, "--backfill-from");
-                case "--backfill-last" -> last = number(args, ++i, "--backfill-last");
                 case "--max-minutes" -> maxMinutes = number(args, ++i, "--max-minutes");
                 default -> throw new IllegalArgumentException("sync 不认识的参数: " + args[i]);
             }
         }
-        int chosen = (noBackfill ? 1 : 0) + (from >= 0 ? 1 : 0) + (last >= 0 ? 1 : 0);
-        if (chosen > 1) {
-            throw new IllegalArgumentException("--no-backfill、--backfill-from、--backfill-last 只能用一个");
+        if (noBackfill && from >= 0) {
+            throw new IllegalArgumentException("--no-backfill 和 --backfill-from 只能用一个");
         }
         if (maxMinutes != null && maxMinutes < 1) {
             throw new IllegalArgumentException("--max-minutes 至少 1");
         }
-        return new Options(dryRun, from, last, noBackfill, maxMinutes);
+        return new Options(dryRun, from, noBackfill, maxMinutes);
     }
 
     static SyncSettings apply(SyncSettings s, Options o) {
         if (o.noBackfill()) {
-            return s.withBackfill(-1, -1);
+            return s.withBackfill(false, s.backfillFromBlock());
         }
-        if (o.backfillFrom() >= 0 || o.backfillLast() >= 0) {
-            return s.withBackfill(o.backfillFrom(), o.backfillLast());
+        if (o.backfillFrom() >= 0) {
+            return s.withBackfill(true, o.backfillFrom());
         }
         return s;
     }

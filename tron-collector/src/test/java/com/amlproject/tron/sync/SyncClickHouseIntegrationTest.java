@@ -1,6 +1,8 @@
 package com.amlproject.tron.sync;
 
+import com.amlproject.tron.node.BlockWithReceipts;
 import com.amlproject.tron.store.ClickHouseClient;
+import com.amlproject.tron.store.ClickHouseWriter;
 import com.amlproject.tron.store.Schema;
 import com.amlproject.tron.store.WriterLock;
 import com.amlproject.tron.sync.SyncFakes.FakeChain;
@@ -16,6 +18,8 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -64,8 +68,9 @@ class SyncClickHouseIntegrationTest {
                 WriterLock.acquire(lockDir, ch.database()), out);
     }
 
-    private static SyncSettings settings(long backfillLast) {
-        return new SyncSettings(Duration.ofSeconds(3), 100, 28_800, -1, backfillLast, 50, 1_000, 0,
+    /** @param backfillFrom 回填往下补到哪个块 */
+    private static SyncSettings settings(long backfillFrom) {
+        return new SyncSettings(Duration.ofSeconds(3), 20, 28_800, true, backfillFrom, 50, 1_000, 0,
                 Duration.ofMinutes(5), -1, Duration.ofHours(1), 200, 3, Duration.ofSeconds(5),
                 Duration.ofMinutes(1), Duration.ofMinutes(10));
     }
@@ -82,7 +87,7 @@ class SyncClickHouseIntegrationTest {
     void tailAndBackfillWriteEveryBlockExactlyOnceAndDailyRollupsFollow() throws Exception {
         SyncLoop.Result r;
         try (ClickHouseSink sink = sink()) {
-            r = new SyncLoop(chain, sink, settings(2_000), out, ticker).run(Duration.ofMinutes(30));
+            r = new SyncLoop(chain, sink, settings(HEIGHT - 2_000), out, ticker).run(Duration.ofMinutes(30));
         }
 
         assertEquals(0, r.exitCode(), output());
@@ -91,6 +96,11 @@ class SyncClickHouseIntegrationTest {
         long lo = q("SELECT min(block_number) FROM $db.blocks");
         long hi = q("SELECT max(block_number) FROM $db.blocks");
         assertEquals(HEIGHT - 2_000, lo, "回填到了起点: " + output());
+        try (ClickHouseSink sink = sink()) {
+            assertEquals(lo, sink.minCommitted().getAsLong());
+            assertEquals(hi, sink.maxCommitted().getAsLong());
+            assertEquals(distinct, sink.committed(lo, hi + ClickHouseWriter.MAX_RANGE).size(), "超过一次能查的范围时分段查");
+        }
         assertTrue(hi >= HEIGHT + 590, "跟块跑了 30 分钟（约 600 块）: " + hi);
         assertEquals(rows, distinct, "没有块写了两次");
         assertEquals(hi - lo + 1, distinct, "中间没有缺口");
@@ -104,7 +114,7 @@ class SyncClickHouseIntegrationTest {
     void restartingResumesWithoutDuplicatesOrGaps() throws Exception {
         for (int i = 0; i < 3; i++) {
             try (ClickHouseSink sink = sink()) {
-                new SyncLoop(chain, sink, settings(300), out, ticker).run(Duration.ofMinutes(2));
+                new SyncLoop(chain, sink, settings(HEIGHT - 300), out, ticker).run(Duration.ofMinutes(2));
             }
             ticker.advance(Duration.ofSeconds(30)); // 停了 30 秒（10 个块）再启动
         }
@@ -113,6 +123,25 @@ class SyncClickHouseIntegrationTest {
         assertEquals(q("SELECT count() FROM $db.blocks"), distinct, "没有块写了两次");
         assertEquals(q("SELECT max(block_number) - min(block_number) + 1 FROM $db.blocks"), distinct,
                 "停机期间的块重启后补上了: " + output());
+    }
+
+    @Test
+    void aDayWhoseCommittedBlocksLostTheirDetailsIsReportedNotSilentlySkipped() throws Exception {
+        try (ClickHouseSink sink = sink()) {
+            // 块 HEIGHT-2,200 到 HEIGHT+10，每天 720 块，跨 4 天
+            for (long start = HEIGHT - 2_200; start <= HEIGHT + 10; start += 100) {
+                List<BlockWithReceipts> batch = new ArrayList<>();
+                for (long n = start; n < Math.min(start + 100, HEIGHT + 11); n++) {
+                    batch.add(BlockWithReceipts.of(chain.block(n), SyncFakes.FakeChain.receipts(n, true)));
+                }
+                sink.write(batch);
+            }
+            // 已提交的块明细却被删了（两个写入者撞坏、或提交后被删）：阶段 2 的核对会发现，sync 要把它说出来
+            ch.delete("DELETE FROM " + ch.database() + ".transfers WHERE block_number = " + (HEIGHT - 1_080));
+            sink.refreshRollups();
+        }
+
+        assertTrue(output().contains("明细对不上"), output());
     }
 
     @Test

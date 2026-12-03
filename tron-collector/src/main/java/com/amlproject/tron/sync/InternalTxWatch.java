@@ -61,11 +61,6 @@ final class InternalTxWatch {
         return null;
     }
 
-    /** 门槛：连续多少块没有就报警；0 = 不检查。 */
-    int silenceBlocks() {
-        return silenceBlocks;
-    }
-
     /** 打印用：看过多少块、多少块有内部交易、最长连续没有的块数。 */
     String summary() {
         if (blocksSeen == 0) {

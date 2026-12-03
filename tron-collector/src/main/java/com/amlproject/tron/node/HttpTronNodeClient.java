@@ -13,6 +13,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -21,7 +22,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Predicate;
 
@@ -204,8 +209,9 @@ public final class HttpTronNodeClient implements TronNodeClient {
         }
         JsonNode node = post(settings.solidityNodeUrl(), "/walletsolidity/getnowblock", "{}",
                 HttpJsonParser::isBlockOrEmpty);
+        // {} 多半是服务商背后某台节点还没同步好：和确认数模式一样当「稍后再取」，sync 每 3 秒调一次，不能因为它停下
         return HttpJsonParser.parseBlock(node)
-                .orElseThrow(() -> new NodeException("getnowblock 没有返回区块: " + safe(node.toString())));
+                .orElseThrow(() -> new IncompleteDataException("getnowblock 没有返回区块（服务商后端节点可能还没同步好），稍后再取"));
     }
 
     /**
@@ -391,7 +397,7 @@ public final class HttpTronNodeClient implements TronNodeClient {
             try {
                 rateLimiter.acquire();
                 requestCount.incrementAndGet();
-                HttpResponse<byte[]> resp = http.send(request, HttpResponse.BodyHandlers.ofByteArray());
+                HttpResponse<byte[]> resp = sendWithin(request, settings.requestTimeout());
                 int code = resp.statusCode();
                 String bodyText = new String(resp.body(), StandardCharsets.UTF_8);
                 if (code == 200) {
@@ -455,6 +461,41 @@ public final class HttpTronNodeClient implements TronNodeClient {
         }
         throw new NodeException(path + " 重试 " + settings.maxAttempts() + " 次仍失败，最后一次: " + lastError
                 + (lastError != null && lastError.startsWith("HTTP 403") ? hintFor(403) : ""));
+    }
+
+    /**
+     * 发请求并读完响应内容，整个过程最多 limit。
+     *
+     * <p>为什么不直接用 {@code http.send}：{@link HttpRequest.Builder#timeout} 只管到收到响应头为止，读响应内容不在里面。
+     * Mac 上实测（2026-12-03）：服务商发了一半内容后停住，sync 整个卡了 4 分半，直到对方断开。
+     * 这里给整次请求一个总时限，超时就取消这次请求、按网络错误重试。
+     *
+     * <p>代价：响应很大、网又慢时也会超时（一批 100 块约 50 MB）。sync 每批默认 20 块（约 10 MB），
+     * 网慢时调大 node.http.request-timeout-ms 或调小批大小。
+     */
+    private HttpResponse<byte[]> sendWithin(HttpRequest request, Duration limit) throws IOException, InterruptedException {
+        CompletableFuture<HttpResponse<byte[]>> f = http.sendAsync(request, HttpResponse.BodyHandlers.ofByteArray());
+        try {
+            return f.get(limit.toMillis(), TimeUnit.MILLISECONDS);
+        } catch (TimeoutException e) {
+            f.cancel(true);
+            throw new HttpTimeoutException("整次请求（含读完响应内容）超过 " + limit.toMillis() + " 毫秒");
+        } catch (InterruptedException e) {
+            f.cancel(true);
+            throw e;
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof IOException io) {
+                throw io;
+            }
+            if (cause instanceof RuntimeException re) {
+                throw re;
+            }
+            if (cause instanceof Error err) {
+                throw err;
+            }
+            throw new IOException(cause);
+        }
     }
 
     /**

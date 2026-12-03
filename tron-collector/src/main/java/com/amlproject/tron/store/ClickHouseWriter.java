@@ -132,7 +132,7 @@ public final class ClickHouseWriter {
     }
 
     /** 一次最多查多大的块号区间：结果整个放在内存里，100 万个块号约几十 MB。 */
-    static final long MAX_RANGE = 1_000_000;
+    public static final long MAX_RANGE = 1_000_000;
 
     /**
      * [from, toExclusive) 里已提交的块号（不管哪个数据源写的），升序。阶段 3 续跑、找缺口用。
@@ -160,6 +160,12 @@ public final class ClickHouseWriter {
     /** 已提交的最大块号；库里一个块都没有时为空。 */
     public OptionalLong maxCommitted() {
         JsonNode r = ch.query("SELECT maxOrNull(block_number) AS m FROM " + table("blocks")).get(0);
+        return r.get("m").isNull() ? OptionalLong.empty() : OptionalLong.of(r.get("m").asLong());
+    }
+
+    /** 已提交的最小块号；库是空的时返回 empty。 */
+    public OptionalLong minCommitted() {
+        JsonNode r = ch.query("SELECT minOrNull(block_number) AS m FROM " + table("blocks")).get(0);
         return r.get("m").isNull() ? OptionalLong.empty() : OptionalLong.of(r.get("m").asLong());
     }
 

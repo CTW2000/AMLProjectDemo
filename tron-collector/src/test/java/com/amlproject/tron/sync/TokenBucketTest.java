@@ -2,7 +2,6 @@ package com.amlproject.tron.sync;
 
 import org.junit.jupiter.api.Test;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -15,7 +14,6 @@ class TokenBucketTest {
     void startsEmptySoARestartCannotSpendAheadOfTime() {
         TokenBucket b = new TokenBucket(86_400, 21, 0); // 每秒 1 个
         assertFalse(b.tryTake(21, 0), "刚启动桶是空的");
-        assertEquals(21 * SEC, b.nanosUntil(21, 0));
         assertFalse(b.tryTake(21, 20 * SEC));
         assertTrue(b.tryTake(21, 21 * SEC));
         assertFalse(b.tryTake(1, 21 * SEC), "扣掉了");
@@ -46,7 +44,6 @@ class TokenBucketTest {
         TokenBucket b = new TokenBucket(0, 21, 0);
         assertTrue(b.unlimited());
         assertTrue(b.tryTake(21, 0));
-        assertEquals(0, b.nanosUntil(21, 0));
     }
 
     @Test

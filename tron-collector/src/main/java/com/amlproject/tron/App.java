@@ -336,10 +336,10 @@ public final class App {
                   rollup             重算日汇总 address_daily（只算块已全部入库的天，按 UTC 划分）
                     --day <日期>     只算这一天，如 2026-12-01
                     --max-days <数量> 不指定 --day 时，一次最多算几天（默认 31）
-                  sync               持续跟新块写库，空闲时按每日额度从新往旧回填历史。Ctrl-C 停（等这一批写完）
-                    --backfill-last <块数>  同时回填跟块起点之前的最近多少块（每天约 28,800 块）
-                    --backfill-from <块号>  同时回填从这个块到跟块起点
-                    --no-backfill    不回填（覆盖配置 sync.backfill.*）
+                  sync               持续跟新块写库，空闲时按每日额度从新往旧补缺口。Ctrl-C 停（等这一批写完）
+                                     默认补库里已有范围内的缺口（从库里最小的块到跟块起点）
+                    --backfill-from <块号>  回填往下补到这个块（补更早的历史）
+                    --no-backfill    这次不回填
                     --dry-run        只取数据、解析，不写库：检查数据源、节奏和额度
                     --max-minutes <分钟>  跑这么久后自己停
 

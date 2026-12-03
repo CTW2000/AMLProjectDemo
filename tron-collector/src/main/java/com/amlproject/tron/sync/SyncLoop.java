@@ -2,7 +2,6 @@ package com.amlproject.tron.sync;
 
 import com.amlproject.tron.node.BlockWithReceipts;
 import com.amlproject.tron.node.HistoryCoverage;
-import com.amlproject.tron.node.HistoryNotAvailableException;
 import com.amlproject.tron.node.IncompleteDataException;
 import com.amlproject.tron.node.NodeException;
 import com.amlproject.tron.node.TronNodeClient;
@@ -24,9 +23,10 @@ import java.util.OptionalLong;
  *
  * <ol>
  *   <li><b>跟新块</b>（优先）：每隔 poll-interval 问一次最新固化块，把 [已写到的下一块, 最新块] 取回来写库。
- *       落后时一批最多 100 块、不等待连着取，直到追上。</li>
- *   <li><b>回填</b>（空闲时）：在 [回填起点, 跟块起点) 里从新往旧找没提交的块，一批批补。每批先从令牌桶里拿够
- *       「1 + 块数」个令牌（每天最多 N 次请求），拿不够就等。</li>
+ *       落后时一批一批不等待连着取，直到追上。</li>
+ *   <li><b>回填</b>（空闲时）：在 [回填下界, 跟块起点) 里从新往旧找没提交的块，一批批补。回填下界是库里最小的块
+ *       （或 --backfill-from，取小的），所以库里已有范围内的缺口（停机、追块上限、手动 ingest 留下的）一定会补上。
+ *       每批先从令牌桶里拿够「1 + 块数」个令牌（每天最多 N 次请求），拿不够就等。</li>
  *   <li><b>检查</b>：每小时取一次金丝雀块的回执，确认数据源还在记内部交易；跟块、回填时顺手数内部交易，
  *       连续 N 块都没有就报警。</li>
  *   <li><b>日汇总</b>：每小时重算一次已经完整的 UTC 天。</li>
@@ -35,13 +35,15 @@ import java.util.OptionalLong;
  * <p>为什么跟块和回填不重叠：跟块只写 ≥ 跟块起点的块，回填只写 &lt; 跟块起点的块，同一个块不会有两个写入者。
  * 跟块起点每次启动重新算（库里已提交的最大块号 + 1），不用另外存。
  *
- * <p>出错怎么办（三种节点异常的约定见 node 包）：
+ * <p>出错怎么办：
  * <ul>
- *   <li>{@link IncompleteDataException}（数据源暂时没有这块、回执不全）：跟块停在这块，下次轮询再取，绝不跳过；
- *       回填跳过这一批，下一轮再补</li>
- *   <li>{@link HistoryNotAvailableException}（数据源没有这段历史）：回填停下（配置的回执边界不对），跟块整个停下</li>
- *   <li>{@link NodeException}（要人看）、写库重试用完、内部交易检查不过：整个 sync 停下，退出码 1</li>
+ *   <li>节点出错（{@link NodeException} 及其子类：数据源暂时没有这块、回执不全、服务商故障重试用完、返回了看不懂的数据）：
+ *       跟块停在这块，越等越久地再试（最长每分钟一次），绝不跳过、不退出，状态行里一直报「跟块卡了」；
+ *       回填把这一批记成失败，下一轮再补，连续几批失败就暂停一会儿。服务商的故障会自己好，常驻进程不该因此退出</li>
+ *   <li>回填写库时数据或程序出错（解析器没见过的交易之类）：重试也一样，只停回填，跟块照常</li>
+ *   <li>写库重试用完、内部交易检查不过、配置错误：整个 sync 停下，退出码 1</li>
  * </ul>
+ * 启动时连不上节点或库也直接退出：一开始就不对，多半是配置问题，早报早改。
  *
  * <p>不是线程安全的；{@link #requestStop()} 可以从别的线程（Ctrl-C）调用。
  */
@@ -50,11 +52,11 @@ public final class SyncLoop {
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss").withZone(ZoneOffset.UTC);
     private static final Duration MAX_SLEEP = Duration.ofSeconds(1);
     private static final Duration MAX_STORE_BACKOFF = Duration.ofMinutes(1);
-    /** 金丝雀块连续几次回执为空就停（偶尔一次可能是服务商后端节点没同步好）。 */
-    static final int CANARY_EMPTY_LIMIT = 3;
+    /** 跟块卡住时，再试的间隔越拉越长，最长这么久。 */
+    static final Duration MAX_STUCK_POLL = Duration.ofMinutes(1);
     /**
-     * 回填连续几批一个块都没写进去就停回填。不设上限的话，回执边界配低了（比如 ZAN 漏配 2,447,391）时，
-     * 回填会把边界之前几百万个块挨个请求一遍、全部失败，白白烧掉几个月的额度。
+     * 回填连续几批一个块都没取到就暂停 retry-pause 再试。服务商故障时不用把整轮都试一遍；回执边界配低了
+     * （比如 ZAN 漏配 2,447,391）时，白费的请求也被限在「每 5 分钟 5 批」，约是回填额度的三分之一，日志每次都会提醒。
      */
     static final int BACKFILL_FAILED_BATCH_LIMIT = 5;
 
@@ -100,8 +102,6 @@ public final class SyncLoop {
     private long requestsAtStart;
     private long transfers;
     private long skippedOtherSource;
-    private Integer canaryBaseline;
-    private int canaryEmpty;
     private long nextPollAt;
     private long nextStatusAt;
     private long nextCanaryAt;
@@ -159,34 +159,25 @@ public final class SyncLoop {
                     continue;
                 }
                 if (now - nextPollAt >= 0) {
-                    boolean caughtUp = tailStep();
-                    nextPollAt = caughtUp ? ticker.nanoTime() + s.pollInterval().toNanos() : ticker.nanoTime();
+                    boolean waitBeforeNext = tailStep();
+                    long t = ticker.nanoTime();
+                    nextPollAt = waitBeforeNext ? t + pollDelay(t) : t;
                     continue;
                 }
                 if (backfillReady(now)) {
                     backfillStep();
                     continue;
                 }
-                // 按「还差多久」比，不按绝对时刻比：nanoTime 的起点是任意的（可以是负数），拿 Long.MAX_VALUE
-                // 当「不用等」的截止时刻，相减会溢出
-                long delay = Math.min(MAX_SLEEP.toNanos(), Math.min(nextPollAt - now, nextStatusAt - now));
-                delay = Math.min(delay, nextRollupAt - now);
-                if (s.canaryBlock() >= 0) {
-                    delay = Math.min(delay, nextCanaryAt - now);
-                }
-                if (plan != null) {
-                    delay = Math.min(delay, backfillDelay(now));
-                }
-                if (maxRuntime != null) {
-                    delay = Math.min(delay, deadline - now);
-                }
-                ticker.sleep(Duration.ofNanos(Math.max(0, delay)));
+                // 最多睡 1 秒就回来看一眼：状态、汇总、金丝雀、回填令牌、截止时间晚 1 秒以内无所谓；只有轮询按点来。
+                // 按「还差多久」比，不按绝对时刻比：nanoTime 的起点是任意的（可以是负数）
+                ticker.sleep(Duration.ofNanos(Math.max(0, Math.min(MAX_SLEEP.toNanos(), nextPollAt - now))));
             }
             return finish(0, "收到停止信号");
         } catch (SyncStoppedException e) {
             return finish(1, e.getMessage());
         } catch (NodeException e) {
-            return finish(1, "节点出错，需要人看：" + e.getMessage());
+            // 只会来自启动阶段：运行中的节点错误跟块、回填各自处理
+            return finish(1, "启动时节点出错（检查节点地址、Key、网络）：" + e.getMessage());
         } catch (StoreUnavailableException e) {
             return finish(1, "库连不上：" + e.getMessage());
         } catch (InterruptedException e) {
@@ -209,10 +200,16 @@ public final class SyncLoop {
         long now = ticker.nanoTime();
         nextStatusAt = now + s.statusInterval().toNanos();
         nextRollupAt = now + s.rollupInterval().toNanos();
+        long latest = client.latestSolidifiedBlockNumber();
+        latestSeen = latest;
         if (s.canaryBlock() >= 0) {
             if (!coverage.hasInternalTx(s.canaryBlock())) {
                 throw new SyncStoppedException("配置错误：金丝雀块 " + s.canaryBlock() + " 在数据源的内部交易边界之前（"
                         + coverage.describe() + "），查它没有意义。sync.canary.block 要选边界之后、已知有内部交易的块");
+            }
+            if (s.canaryBlock() > latest) {
+                throw new SyncStoppedException(String.format("配置错误：金丝雀块 %,d 比数据源的最新固化块 %,d 还新（写错了？）。"
+                        + "sync.canary.block 要选已知有内部交易的老块", s.canaryBlock(), latest));
             }
             checkCanary();
             nextCanaryAt = ticker.nanoTime() + s.canaryInterval().toNanos();
@@ -220,8 +217,6 @@ public final class SyncLoop {
             say("金丝雀块检查：关闭（sync.canary.block = -1）");
         }
 
-        long latest = client.latestSolidifiedBlockNumber();
-        latestSeen = latest;
         OptionalLong max = sink.maxCommitted();
         if (max.isEmpty()) {
             tailNext = latest;
@@ -233,9 +228,9 @@ public final class SyncLoop {
         } else if (latest - max.getAsLong() > s.maxCatchUpBlocks()) {
             tailNext = latest;
             say(String.format("⚠ 库里最新的块 %,d 落后 %,d 块，超过 %,d（sync.tail.max-catch-up-blocks）："
-                            + "跟块从最新的 %,d 开始，中间的缺口交给回填（受每日额度限制）%s",
+                            + "跟块从最新的 %,d 开始，中间的缺口由回填按额度补%s",
                     max.getAsLong(), latest - max.getAsLong(), s.maxCatchUpBlocks(), latest,
-                    s.backfillEnabled() ? "" : "。回填没开，这段会一直缺"));
+                    s.backfill() ? "" : "。这次关了回填（--no-backfill），下次不加这个参数启动就会补"));
         } else {
             tailNext = max.getAsLong() + 1;
             say(String.format("从块 %,d 接着跟（落后 %,d 块）", tailNext, latest - max.getAsLong()));
@@ -243,26 +238,41 @@ public final class SyncLoop {
         tailStart = tailNext;
         nextPollAt = ticker.nanoTime();
 
-        if (!s.backfillEnabled()) {
-            say("回填：关闭");
+        if (!s.backfill()) {
+            say("回填：关闭（--no-backfill）");
             return;
         }
-        long wanted = s.backfillStart(tailStart);
+        // 回填下界 = 库里最小的块（和 --backfill-from 取小的）：库里已有范围内的缺口一定在回填范围里，
+        // 不管它是停机、追块上限还是手动 ingest 留下的，也不管重启多少次
+        OptionalLong min = sink.minCommitted();
+        long wanted;
+        if (s.backfillFromBlock() >= 0) {
+            wanted = min.isPresent() ? Math.min(s.backfillFromBlock(), min.getAsLong()) : s.backfillFromBlock();
+        } else if (min.isPresent()) {
+            wanted = min.getAsLong();
+        } else {
+            say("回填：库是空的，没有要补的缺口（要补更早的历史，用 --backfill-from 块号）");
+            backfillState = "没有要补的";
+            return;
+        }
         // 0 号块（创世块）的交易是初始分配，没有回执；回执边界之前的块数据源拿不到。从两者之后开始
         backfillFrom = Math.max(wanted, Math.max(1, coverage.receiptsFromBlock()));
         if (backfillFrom != wanted) {
-            say(String.format("回填起点从 %,d 抬到 %,d（创世块没有回执；%s）", wanted, backfillFrom, coverage.describe()));
+            say(String.format("回填下界从 %,d 抬到 %,d（创世块没有回执；%s）", wanted, backfillFrom, coverage.describe()));
         }
         if (backfillFrom >= tailStart) {
-            say(String.format("回填：范围是空的（起点 %,d ≥ 跟块起点 %,d）", backfillFrom, tailStart));
+            say(String.format("回填：范围是空的（下界 %,d ≥ 跟块起点 %,d）", backfillFrom, tailStart));
             backfillState = "范围是空的";
             return;
         }
         budget = new TokenBucket(s.backfillRequestsPerDay(), s.backfillBatchBlocks() + 1, ticker.nanoTime());
         newPass(ticker.nanoTime());
-        say(String.format("回填：[%,d, %,d)，共 %,d 块，从新往旧补；%s", backfillFrom, tailStart, tailStart - backfillFrom,
-                budget.unlimited() ? "请求不限额" : String.format("每天最多 %,d 次请求（约 %,d 块）",
-                        s.backfillRequestsPerDay(), blocksPerDay())));
+        long size = tailStart - backfillFrom;
+        long perDay = Math.max(1, blocksPerDay());
+        say(String.format("回填：[%,d, %,d)，共 %,d 块（下界是%s），只补里面没提交的块，从新往旧；%s", backfillFrom, tailStart,
+                size, s.backfillFromBlock() >= 0 && s.backfillFromBlock() == wanted ? " --backfill-from" : "库里最小的块",
+                budget.unlimited() ? "请求不限额" : String.format("每天最多 %,d 次请求（约 %,d 块；这段全缺的话要约 %,d 天）",
+                        s.backfillRequestsPerDay(), perDay, (size + perDay - 1) / perDay)));
     }
 
     private long blocksPerDay() {
@@ -274,12 +284,12 @@ public final class SyncLoop {
     // 跟新块
     // =====================================================================
 
-    /** @return true = 已经追上（或这次取不到），按间隔再问；false = 还落后，马上接着取 */
+    /** @return true = 已经追上或卡住了，等一会儿再问；false = 还落后，马上接着取 */
     private boolean tailStep() throws InterruptedException {
         Block latestBlock;
         try {
             latestBlock = client.latestSolidifiedBlock();
-        } catch (IncompleteDataException e) {
+        } catch (NodeException e) {
             tailProblem(e);
             return true;
         }
@@ -300,54 +310,66 @@ public final class SyncLoop {
             } else {
                 blocks.addAll(fetch(tailNext, last + 1));
             }
-        } catch (IncompleteDataException e) {
+        } catch (NodeException e) {
             tailProblem(e);
             return true;
         }
         List<BlockWithReceipts> ready = new ArrayList<>();
-        boolean incomplete = false;
+        NodeException stuckAt = null;
         for (Block b : blocks) {
             try {
                 ready.add(BlockWithReceipts.of(b, client.getTransactionInfos(b.number()), coverage));
-            } catch (IncompleteDataException e) {
+            } catch (NodeException e) {
                 // 只写到这块之前：跟块绝不跳过块，下次轮询从这块重取
-                tailProblem(e);
-                incomplete = true;
+                stuckAt = e;
                 break;
-            } catch (HistoryNotAvailableException e) {
-                throw new SyncStoppedException("跟新块时数据源说没有块 " + b.number() + " 的回执："
-                        + e.getMessage() + "。新块不该这样，检查 node.history.receipts-from-block 配置", e);
             }
         }
-        if (ready.isEmpty()) {
+        if (!ready.isEmpty()) {
+            write(ready);
+            BlockWithReceipts lastReady = ready.get(ready.size() - 1);
+            tailNext = lastReady.block().number() + 1;
+            lastWrittenTimeMs = lastReady.block().timestampMs();
+            tailBlocks += ready.size();
+            if (tailStuckSince >= 0) {
+                say(String.format("跟块恢复：块 %,d 起写进去了（卡了 %d 秒）", ready.get(0).block().number(),
+                        Duration.ofNanos(ticker.nanoTime() - tailStuckSince).toSeconds()));
+                tailStuckSince = -1;
+                tailProblem = null;
+            }
+            String alarm = watch(tailWatch, ready);
+            if (alarm != null) {
+                throw new SyncStoppedException("跟新块时 " + alarm + "。数据源可能不再记内部交易了，继续写会把「没记」当成「没有」。"
+                        + "这些块已经写进库：确认数据源（vm.saveInternalTx）后，这段要整段重灌。"
+                        + "如果确认是正常现象，调大 sync.internal-tx.silence-blocks");
+            }
+        }
+        if (stuckAt != null || ready.isEmpty()) {
+            if (stuckAt != null) {
+                tailProblem(stuckAt);
+            }
             return true;
         }
-        write(ready);
-        long firstWritten = ready.get(0).block().number();
-        BlockWithReceipts lastReady = ready.get(ready.size() - 1);
-        tailNext = lastReady.block().number() + 1;
-        lastWrittenTimeMs = lastReady.block().timestampMs();
-        tailBlocks += ready.size();
-        if (tailStuckSince >= 0) {
-            say(String.format("跟块恢复：块 %,d 起写进去了（卡了 %d 秒）", firstWritten,
-                    Duration.ofNanos(ticker.nanoTime() - tailStuckSince).toSeconds()));
-            tailStuckSince = -1;
-            tailProblem = null;
-        }
-        String alarm = watch(tailWatch, ready);
-        if (alarm != null) {
-            throw new SyncStoppedException("跟新块时 " + alarm + "。数据源可能不再记内部交易了，继续写会把「没记」当成「没有」。"
-                    + "这些块已经写进库：确认数据源（vm.saveInternalTx）后，这段要整段重灌。"
-                    + "如果确认是正常现象，调大 sync.internal-tx.silence-blocks");
-        }
-        return incomplete || lastReady.block().number() == latest;
+        return ready.get(ready.size() - 1).block().number() == latest;
     }
 
-    private void tailProblem(IncompleteDataException e) {
+    private void tailProblem(NodeException e) {
         if (tailStuckSince < 0) {
             tailStuckSince = ticker.nanoTime();
         }
         tailProblem = e.getMessage();
+    }
+
+    /**
+     * 下次轮询前等多久。正常是 poll-interval；卡住时等「已经卡了多久」（3、3、6、12……秒），最长 1 分钟：
+     * 服务商出故障时少打扰它、少烧额度，故障一好最多 1 分钟就能接上。不另外记状态，只看卡住的起点。
+     */
+    private long pollDelay(long now) {
+        long poll = s.pollInterval().toNanos();
+        if (tailStuckSince < 0) {
+            return poll;
+        }
+        return Math.min(Math.max(poll, MAX_STUCK_POLL.toNanos()), Math.max(poll, now - tailStuckSince));
     }
 
     // =====================================================================
@@ -376,17 +398,6 @@ public final class SyncLoop {
         return budget.tryTake(cost(pending), now);
     }
 
-    /** 回填还要等多少纳秒才能做下一步（只在 plan != null 时调用）。 */
-    private long backfillDelay(long now) {
-        if (now - backfillResumeAt < 0) {
-            return backfillResumeAt - now;
-        }
-        if (pending == null) {
-            return 0;
-        }
-        return budget.nanosUntil(cost(pending), now);
-    }
-
     /** 取一批块要几次请求：一个块用 getblockbynum，多个块用 getblockbylimitnext；再加每块一次回执。 */
     private static int cost(BackfillPlan.Range r) {
         return 1 + r.size();
@@ -398,76 +409,73 @@ public final class SyncLoop {
         List<Block> blocks;
         try {
             blocks = fetch(r.start(), r.end());
-        } catch (IncompleteDataException e) {
+        } catch (NodeException e) {
             passFailed += r.size();
             lastBackfillProblem = "块 " + r + "：" + e.getMessage();
             batchFailed();
             return;
         }
         List<BlockWithReceipts> ready = new ArrayList<>();
-        String noHistory = null;
         for (Block b : blocks) {
             try {
                 ready.add(BlockWithReceipts.of(b, client.getTransactionInfos(b.number()), coverage));
-            } catch (IncompleteDataException e) {
+            } catch (NodeException e) {
+                // 这一块下一轮再试；同一批的其他块照写
                 passFailed++;
                 lastBackfillProblem = e.getMessage();
-            } catch (HistoryNotAvailableException e) {
-                noHistory = e.getMessage();
-                break;
             }
         }
-        if (ready.isEmpty() && noHistory == null) {
+        if (ready.isEmpty()) {
             batchFailed();
             return;
         }
-        if (!ready.isEmpty()) {
-            failedBatchesInARow = 0;
+        failedBatchesInARow = 0;
+        try {
             write(ready);
-            passWritten += ready.size();
-            backfillBlocks += ready.size();
-            String alarm = watch(backfillWatch, ready);
-            if (alarm != null) {
-                stopBackfill("回填时 " + alarm + "。最可能是配置漏了数据源的内部交易边界（node.history.internal-tx-from-block，"
-                        + "ZAN 是 61,639,105）；如果是很早的历史（2019 年以前合约很少），也可能是正常现象，调大或关掉 "
-                        + "sync.internal-tx.silence-blocks。这些块已经写进库，配好边界后要整段重灌。跟新块不受影响");
-                return;
-            }
+        } catch (SyncStoppedException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            // 数据或程序问题（解析器没见过的交易形状之类）：重试也一样，停回填；跟块写的是别的块，不受影响
+            e.printStackTrace(out);
+            stopBackfill(String.format("写块 %,d – %,d 时出错（数据或程序问题，要人看）：%s。跟新块不受影响",
+                    ready.get(0).block().number(), ready.get(ready.size() - 1).block().number(), e));
+            return;
         }
-        if (noHistory != null) {
-            stopBackfill("回填时数据源说没有这段历史：" + noHistory
-                    + "。回执边界配置（node.history.receipts-from-block）可能太低，用 coverage 命令实测后改配置再启动。跟新块不受影响");
+        passWritten += ready.size();
+        backfillBlocks += ready.size();
+        String alarm = watch(backfillWatch, ready);
+        if (alarm != null) {
+            stopBackfill("回填时 " + alarm + "。最可能是配置漏了数据源的内部交易边界（node.history.internal-tx-from-block，"
+                    + "ZAN 是 61,639,105）；如果是很早的历史（2019 年以前合约很少），也可能是正常现象，调大或关掉 "
+                    + "sync.internal-tx.silence-blocks。这些块已经写进库，配好边界后要整段重灌。跟新块不受影响");
         }
     }
 
+    /** 连续几批一个块都没取到：暂停一会儿再试（不是永久停）。 */
     private void batchFailed() {
         failedBatchesInARow++;
         if (failedBatchesInARow >= BACKFILL_FAILED_BATCH_LIMIT) {
-            stopBackfill(String.format("连续 %d 批一个块都没取到（最后一次：%s）。可能是数据源故障，"
-                            + "也可能是回执边界配低了（node.history.receipts-from-block，用 coverage 命令实测）。"
-                            + "停止回填免得白烧额度，下次启动会再试。跟新块不受影响",
-                    failedBatchesInARow, lastBackfillProblem));
+            say(String.format("⚠ 回填连续 %d 批一个块都没取到（最后一次：%s），暂停 %d 秒再试。"
+                            + "一直这样的话，可能是数据源故障，也可能是回执边界配低了（node.history.receipts-from-block，"
+                            + "用 coverage 命令实测）。跟新块不受影响",
+                    failedBatchesInARow, lastBackfillProblem, s.backfillRetryPause().toSeconds()));
+            failedBatchesInARow = 0;
+            backfillResumeAt = ticker.nanoTime() + s.backfillRetryPause().toNanos();
         }
     }
 
     private void endPass(long now) {
-        if (passWritten == 0) {
-            if (passFailed == 0) {
-                say(String.format("回填完成：[%,d, %,d) 全部已提交（第 %d 轮核对没有缺口）", backfillFrom, tailStart, pass));
-                backfillState = "完成";
-                plan = null;
-            } else {
-                stopBackfill(String.format("回填第 %d 轮一个块也没写进去，还有 %,d 个块取不到（最后一次：%s）。"
-                        + "停止回填，下次启动会再试", pass, passFailed, lastBackfillProblem));
-            }
+        if (passWritten == 0 && passFailed == 0) {
+            say(String.format("回填完成：[%,d, %,d) 全部已提交（第 %d 轮核对没有缺口）", backfillFrom, tailStart, pass));
+            backfillState = "完成";
+            plan = null;
             return;
         }
-        boolean hadFailures = passFailed > 0;
-        if (hadFailures) {
+        if (passFailed > 0) {
             say(String.format("回填第 %d 轮：写了 %,d 块，%,d 块暂时取不到（最后一次：%s），%d 秒后再扫一轮",
                     pass, passWritten, passFailed, lastBackfillProblem, s.backfillRetryPause().toSeconds()));
         }
-        newPass(hadFailures ? now + s.backfillRetryPause().toNanos() : now);
+        newPass(passFailed > 0 ? now + s.backfillRetryPause().toNanos() : now);
     }
 
     /** 开新的一轮：重新从提交记录里找缺口（上一轮写进去的块这次会被跳过，所以写满一轮后还要再扫一轮确认没有缺口）。 */
@@ -482,9 +490,10 @@ public final class SyncLoop {
         backfillState = "第 " + pass + " 轮";
     }
 
+    /** 回填停到进程退出（下次启动再试）。原因留在状态里，之后每分钟的状态行都会带上。 */
     private void stopBackfill(String why) {
         say("⚠ 回填停止：" + why);
-        backfillState = "已停止";
+        backfillState = "已停止（" + why + "）";
         plan = null;
         pending = null;
     }
@@ -546,43 +555,30 @@ public final class SyncLoop {
     }
 
     /**
-     * 金丝雀块：已知有内部交易的块。取它的回执（1 次请求），一条内部交易都没有就说明数据源现在不返回内部交易了。
-     * 只看「有没有」不看条数：节点开不开 vm.saveFeaturedInternalTx，条数会不同。
+     * 金丝雀块：已知有内部交易的块。取它的块和回执（2 次请求），核对回执齐全后，一条内部交易都没有就说明数据源现在
+     * 不返回内部交易了，停下。取不到、回执不全只是「这次查不了」，下次再查：这时不会有错的数据写进库。
+     * 只看「有没有」不看条数：节点开不开 vm.saveFeaturedInternalTx，条数会不同（条数打在日志里，变了人能看到）。
      */
     private void checkCanary() {
         long n = s.canaryBlock();
-        List<TransactionInfo> infos;
+        BlockWithReceipts b;
         try {
-            infos = client.getTransactionInfos(n);
-        } catch (IncompleteDataException e) {
+            Block block = client.getBlock(n).orElseThrow(() -> new IncompleteDataException("数据源上没有块 " + n));
+            b = BlockWithReceipts.of(block, client.getTransactionInfos(n), coverage);
+        } catch (NodeException e) {
             say("⚠ 金丝雀块 " + n + " 这次取不到，下次再查：" + e.getMessage());
             return;
         }
-        if (infos.isEmpty()) {
-            canaryEmpty++;
-            if (canaryEmpty >= CANARY_EMPTY_LIMIT) {
-                throw new SyncStoppedException("金丝雀块 " + n + " 连续 " + canaryEmpty + " 次回执是空的："
-                        + "数据源可能没有这段历史的回执了。确认数据源后再启动");
-            }
-            say("⚠ 金丝雀块 " + n + " 的回执是空的（服务商的后端节点可能没同步好），下次再查");
-            return;
+        int internal = 0;
+        for (TransactionInfo info : b.receipts()) {
+            internal += info.internalTransactions().size();
         }
-        canaryEmpty = 0;
-        int internal = infos.stream().mapToInt(i -> i.internalTransactions().size()).sum();
         if (internal == 0) {
-            throw new SyncStoppedException("金丝雀块 " + n + " 有 " + infos.size() + " 条回执，却一条内部交易都没有："
+            throw new SyncStoppedException("金丝雀块 " + n + " 的 " + b.receipts().size() + " 条回执齐全，却一条内部交易都没有："
                     + "数据源现在不返回内部交易了（节点没开 vm.saveInternalTx，或服务商换了后端）。"
                     + "继续写会把「没记」当成「没有」，所以停下。确认数据源后再启动");
         }
-        if (canaryBaseline == null) {
-            canaryBaseline = internal;
-            say("金丝雀块 " + n + "：" + internal + " 条内部交易，数据源在记内部交易 ✓");
-        } else if (canaryBaseline != internal) {
-            say("⚠ 金丝雀块 " + n + " 的内部交易从 " + canaryBaseline + " 条变成 " + internal + " 条："
-                    + "服务商可能换了后端（开不开 vm.saveFeaturedInternalTx 条数不同）。新块照常写，"
-                    + "但以后重灌旧块时，内部转账的编号可能和之前写的对不上");
-            canaryBaseline = internal;
-        }
+        say("金丝雀块 " + n + "：" + internal + " 条内部交易，数据源在记内部交易 ✓");
     }
 
     private void refreshRollups() {
@@ -608,7 +604,7 @@ public final class SyncLoop {
             sb.append(String.format("\n   ⚠ 跟块卡了 %d 秒：%s", Duration.ofNanos(ticker.nanoTime() - tailStuckSince).toSeconds(),
                     tailProblem));
         }
-        if (s.backfillEnabled()) {
+        if (s.backfill()) {
             sb.append(String.format("\n   回填：%s，本次写了 %,d 块", backfillState, backfillBlocks));
             if (plan != null) {
                 sb.append(String.format("，这一轮还剩约 %,d 块没扫", plan.remainingBlocks()));

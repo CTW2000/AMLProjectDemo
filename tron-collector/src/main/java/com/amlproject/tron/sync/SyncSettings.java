@@ -11,8 +11,9 @@ import java.time.Duration;
  * @param pollInterval            跟块时多久问一次最新固化块
  * @param tailBatchBlocks         跟块落后时一批取多少块（最多 100）
  * @param maxCatchUpBlocks        启动时库里最新的块落后超过这么多，跟块就从最新块开始，中间的缺口交给回填（受额度限制）
- * @param backfillFromBlock       回填从哪个块开始（绝对块号）；-1 = 不按块号
- * @param backfillLastBlocks      回填跟块起点之前的最近多少块（每天约 28,800 块）；-1 = 不按块数。两个都是 -1 就不回填
+ * @param backfill                回不回填（命令行 --no-backfill 关掉）
+ * @param backfillFromBlock       回填往下补到哪个块（绝对块号）；-1 = 只补库里最小的块以上的缺口。
+ *                                下界取它和库里最小的块里较小的那个，所以库里已有范围内的缺口总会补上
  * @param backfillBatchBlocks     回填一批取多少块（最多 100）。一批要 1 + 块数 次请求
  * @param sliceBlocks             回填找缺口时一次查多少块的提交记录
  * @param backfillRequestsPerDay  回填每天最多用多少次请求；0 = 不限（自建节点）
@@ -29,8 +30,8 @@ public record SyncSettings(
         Duration pollInterval,
         int tailBatchBlocks,
         long maxCatchUpBlocks,
+        boolean backfill,
         long backfillFromBlock,
-        long backfillLastBlocks,
         int backfillBatchBlocks,
         int sliceBlocks,
         long backfillRequestsPerDay,
@@ -51,12 +52,6 @@ public record SyncSettings(
         }
         if (backfillFromBlock < -1) {
             throw new IllegalArgumentException("sync.backfill.from-block 只能是 -1 或块号");
-        }
-        if (backfillLastBlocks < -1) {
-            throw new IllegalArgumentException("sync.backfill.last-blocks 只能是 -1 或块数");
-        }
-        if (backfillFromBlock >= 0 && backfillLastBlocks >= 0) {
-            throw new IllegalArgumentException("sync.backfill.from-block 和 sync.backfill.last-blocks 只能设一个");
         }
         batch(backfillBatchBlocks, "sync.backfill.batch-blocks");
         if (sliceBlocks < 1) {
@@ -86,8 +81,8 @@ public record SyncSettings(
                 Duration.ofMillis(c.getLong("sync.tail.poll-interval-ms")),
                 c.getInt("sync.tail.batch-blocks"),
                 c.getLong("sync.tail.max-catch-up-blocks"),
+                true,
                 c.getLong("sync.backfill.from-block"),
-                c.getLong("sync.backfill.last-blocks"),
                 c.getInt("sync.backfill.batch-blocks"),
                 c.getInt("sync.backfill.slice-blocks"),
                 c.getLong("sync.backfill.requests-per-day"),
@@ -101,20 +96,11 @@ public record SyncSettings(
                 Duration.ofMillis(c.getLong("sync.rollup.interval-ms")));
     }
 
-    /** 命令行覆盖回填范围（--backfill-from N、--backfill-last N、--no-backfill）。 */
-    public SyncSettings withBackfill(long fromBlock, long lastBlocks) {
-        return new SyncSettings(pollInterval, tailBatchBlocks, maxCatchUpBlocks, fromBlock, lastBlocks,
+    /** 命令行覆盖回填（--no-backfill、--backfill-from N）。 */
+    public SyncSettings withBackfill(boolean on, long fromBlock) {
+        return new SyncSettings(pollInterval, tailBatchBlocks, maxCatchUpBlocks, on, fromBlock,
                 backfillBatchBlocks, sliceBlocks, backfillRequestsPerDay, backfillRetryPause, canaryBlock,
                 canaryInterval, silenceBlocks, storeMaxAttempts, storeBackoff, statusInterval, rollupInterval);
-    }
-
-    boolean backfillEnabled() {
-        return backfillFromBlock >= 0 || backfillLastBlocks >= 0;
-    }
-
-    /** 回填起点（还没按数据源的回执边界抬高）：跟块起点 tailStart 之前。 */
-    long backfillStart(long tailStart) {
-        return backfillFromBlock >= 0 ? backfillFromBlock : Math.max(0, tailStart - backfillLastBlocks);
     }
 
     private static void positive(Duration d, String name) {

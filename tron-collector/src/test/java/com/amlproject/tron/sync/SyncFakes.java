@@ -3,6 +3,7 @@ package com.amlproject.tron.sync;
 import com.amlproject.tron.node.BlockWithReceipts;
 import com.amlproject.tron.node.HistoryCoverage;
 import com.amlproject.tron.node.IncompleteDataException;
+import com.amlproject.tron.node.NodeException;
 import com.amlproject.tron.node.TronNodeClient;
 import com.amlproject.tron.node.model.Block;
 import com.amlproject.tron.node.model.Transaction;
@@ -75,6 +76,11 @@ final class SyncFakes {
         final Set<Long> alwaysIncomplete = new HashSet<>();
         /** 下一次任何请求抛这个异常。 */
         RuntimeException failNext;
+        /** 服务商故障：假链创建后第 [outageFrom, outageUntil) 这段时间里，任何请求都抛 NodeException（像重试用完的 502）。 */
+        Duration outageFrom;
+        Duration outageUntil;
+        /** 这些块的回执永远抛 NodeException（服务商老历史的脏数据：回执里混入别的块之类）。 */
+        final Set<Long> nodeErrorReceipts = new HashSet<>();
         /** 金丝雀块的回执：null = 正常（带内部交易）。 */
         List<TransactionInfo> canaryReceipts;
         /** 从第二次查金丝雀块起改用这个回执（null = 不变）。 */
@@ -147,6 +153,10 @@ final class SyncFakes {
                 failNext = null;
                 throw e;
             }
+            long since = ticker.nanoTime() - startNanos;
+            if (outageFrom != null && since >= outageFrom.toNanos() && since < outageUntil.toNanos()) {
+                throw new NodeException("模拟：服务商 HTTP 502，重试 5 次仍失败");
+            }
         }
 
         @Override
@@ -205,6 +215,9 @@ final class SyncFakes {
                 }
             }
             receiptRequests.add(n);
+            if (nodeErrorReceipts.contains(n)) {
+                throw new NodeException("模拟：块 " + n + " 的回执里混入了别的块的回执");
+            }
             if (n < noReceiptsBelow || alwaysIncomplete.contains(n)) {
                 return List.of();
             }
@@ -251,12 +264,19 @@ final class SyncFakes {
         int committedQueries;
         /** 接下来几次 committed() 抛「库不可用」。 */
         int committedFailures;
+        /** 写到这些块时抛 IllegalStateException（解析器没见过的数据之类，不是库的问题）。 */
+        final Set<Long> poison = new HashSet<>();
 
         @Override
         public WriteResult write(List<BlockWithReceipts> blocks) {
             if (unavailableTimes > 0) {
                 unavailableTimes--;
                 throw new StoreUnavailableException("模拟：ClickHouse 连不上", null);
+            }
+            for (BlockWithReceipts b : blocks) {
+                if (poison.contains(b.block().number())) {
+                    throw new IllegalStateException("模拟：块 " + b.block().number() + " 里有解析器没见过的交易形状");
+                }
             }
             long prev = -1;
             List<Long> skipped = new ArrayList<>();
@@ -291,6 +311,11 @@ final class SyncFakes {
         @Override
         public OptionalLong maxCommitted() {
             return committed.isEmpty() ? OptionalLong.empty() : OptionalLong.of(committed.last());
+        }
+
+        @Override
+        public OptionalLong minCommitted() {
+            return committed.isEmpty() ? OptionalLong.empty() : OptionalLong.of(committed.first());
         }
 
         @Override

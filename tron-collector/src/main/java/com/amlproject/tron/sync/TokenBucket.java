@@ -56,16 +56,6 @@ final class TokenBucket {
         return false;
     }
 
-    /** 还要等多少纳秒才够 n 个令牌；已经够了返回 0。 */
-    long nanosUntil(int n, long nowNanos) {
-        if (unlimited()) {
-            return 0;
-        }
-        refill(nowNanos);
-        double missing = n - tokens;
-        return missing <= 0 ? 0 : (long) Math.ceil(missing / tokensPerNano);
-    }
-
     private void refill(long nowNanos) {
         long elapsed = nowNanos - lastNanos;
         if (elapsed > 0) {

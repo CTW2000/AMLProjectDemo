@@ -30,14 +30,19 @@ class SyncLoopTest {
 
     /** 测试默认：不回填、不查金丝雀块、不查内部交易，其他同正式默认值。 */
     private static SyncSettings settings() {
-        return new SyncSettings(Duration.ofSeconds(3), 100, 28_800, -1, -1, 20, 100_000, 0,
+        return new SyncSettings(Duration.ofSeconds(3), 20, 28_800, false, -1, 20, 100_000, 0,
                 Duration.ofMinutes(5), -1, Duration.ofHours(1), 0, 10, Duration.ofSeconds(5),
                 Duration.ofMinutes(1), Duration.ofHours(1));
     }
 
+    /** 回填打开，额度不限：下界是库里最小的块和 from 里小的那个（from = -1 只看库）。 */
+    private static SyncSettings backfill(long from) {
+        return settings().withBackfill(true, from);
+    }
+
     private static SyncSettings with(SyncSettings s, long requestsPerDay, long canary, int silence) {
-        return new SyncSettings(s.pollInterval(), s.tailBatchBlocks(), s.maxCatchUpBlocks(), s.backfillFromBlock(),
-                s.backfillLastBlocks(), s.backfillBatchBlocks(), s.sliceBlocks(), requestsPerDay, s.backfillRetryPause(),
+        return new SyncSettings(s.pollInterval(), s.tailBatchBlocks(), s.maxCatchUpBlocks(), s.backfill(),
+                s.backfillFromBlock(), s.backfillBatchBlocks(), s.sliceBlocks(), requestsPerDay, s.backfillRetryPause(),
                 canary, s.canaryInterval(), silence, s.storeMaxAttempts(), s.storeBackoff(), s.statusInterval(),
                 s.rollupInterval());
     }
@@ -95,7 +100,7 @@ class SyncLoopTest {
 
         assertFalse(sink.committed.contains(HEIGHT - 38_999), "超过 1 天的落后不由跟块一口气补");
         assertTrue(sink.committed.contains(HEIGHT), "直接从最新块开始跟");
-        assertTrue(output().contains("回填没开，这段会一直缺"), output());
+        assertTrue(output().contains("下次不加这个参数启动就会补"), output());
     }
 
     @Test
@@ -121,13 +126,13 @@ class SyncLoopTest {
     }
 
     @Test
-    void nodeErrorStopsWithExitCode1() {
+    void aNodeErrorAtStartupStopsWithExitCode1() {
         chain.failNext = new NodeException("模拟：节点返回了看不懂的数据");
 
         SyncLoop.Result r = run(settings(), Duration.ofMinutes(1));
 
         assertEquals(1, r.exitCode());
-        assertTrue(r.reason().contains("节点出错") && r.reason().contains("看不懂"), r.reason());
+        assertTrue(r.reason().contains("启动时节点出错") && r.reason().contains("看不懂"), r.reason());
         assertTrue(sink.committed.isEmpty());
     }
 
@@ -207,7 +212,7 @@ class SyncLoopTest {
 
     @Test
     void backfillFillsOnlyTheMissingBlocksNewestFirst() {
-        SyncSettings s = settings().withBackfill(-1, 1_000);
+        SyncSettings s = backfill(HEIGHT - 1_000);
         sink.commitRange(HEIGHT - 1_000, HEIGHT - 900);
         sink.commitRange(HEIGHT - 500, HEIGHT - 450);
         sink.commitRange(HEIGHT - 3, HEIGHT);
@@ -229,7 +234,7 @@ class SyncLoopTest {
     @Test
     void backfillStaysWithinTheDailyRequestBudget() {
         // 每天 8,640 次 = 每秒 0.1 次；一批 20 块要 21 次请求
-        SyncSettings s = with(settings().withBackfill(HEIGHT - 50_000, -1), 8_640, -1, 0);
+        SyncSettings s = with(backfill(HEIGHT - 50_000), 8_640, -1, 0);
         chain.isBackfill = n -> n >= 0 && n < HEIGHT;
 
         run(s, Duration.ofHours(2));
@@ -241,35 +246,37 @@ class SyncLoopTest {
 
     @Test
     void restartingDoesNotGrantExtraBudget() {
-        SyncSettings s = with(settings().withBackfill(HEIGHT - 50_000, -1), 8_640, -1, 0);
+        SyncSettings s = with(backfill(HEIGHT - 50_000), 8_640, -1, 0);
         chain.isBackfill = n -> n >= 0 && n < HEIGHT;
 
-        // 每次跑 3 分钟就重启，重启 20 次（共 1 小时）
-        for (int i = 0; i < 20; i++) {
-            new SyncLoop(chain, sink, s, out, ticker).run(Duration.ofMinutes(3));
+        // 每次跑 10 分钟就重启，重启 12 次（共 2 小时）
+        for (int i = 0; i < 12; i++) {
+            new SyncLoop(chain, sink, s, out, ticker).run(Duration.ofMinutes(10));
         }
 
-        long allowed = 8_640L / 24;
-        assertTrue(chain.backfillRequests <= allowed, "重启不能多给额度：一小时最多 " + allowed + "，实际 " + chain.backfillRequests);
+        long allowed = 8_640L * 2 / 24;
+        assertTrue(chain.backfillRequests <= allowed, "重启不能多给额度：两小时最多 " + allowed + "，实际 " + chain.backfillRequests);
+        // 桶从空开始，每次重启丢掉不到一批的零头：10 分钟攒 60 个令牌，够 2 批（42 次）
+        assertTrue(chain.backfillRequests >= 12 * 42, "重启后回填照常用额度: " + chain.backfillRequests);
     }
 
     @Test
-    void backfillStartIsRaisedPastGenesisAndTheReceiptsBoundary() {
+    void backfillLowerBoundIsRaisedPastGenesisAndTheReceiptsBoundary() {
         chain.coverage = new HistoryCoverage(HEIGHT - 300, HEIGHT - 300);
-        SyncSettings s = settings().withBackfill(0, -1);
+        SyncSettings s = backfill(0);
 
         run(with(s, 0, -1, 0), Duration.ofMinutes(30));
 
         assertEquals(List.of(), sink.gaps(HEIGHT - 300, HEIGHT));
         assertFalse(sink.committed.contains(HEIGHT - 301), "边界之前不取");
         assertFalse(chain.receiptRequests.contains(0L), "创世块不取");
-        assertTrue(output().contains("回填起点从 0 抬到 " + String.format("%,d", HEIGHT - 300)), output());
+        assertTrue(output().contains("回填下界从 0 抬到 " + String.format("%,d", HEIGHT - 300)), output());
     }
 
     @Test
     void aStoreOutageWhileLookingForGapsPausesBackfillInsteadOfStopping() {
         sink.committedFailures = 2;
-        SyncSettings s = with(settings().withBackfill(-1, 100), 0, -1, 0);
+        SyncSettings s = with(backfill(HEIGHT - 100), 0, -1, 0);
 
         SyncLoop.Result r = run(s, Duration.ofMinutes(30));
 
@@ -281,7 +288,7 @@ class SyncLoopTest {
     @Test
     void temporarilyMissingBlocksAreRetriedInTheNextPass() {
         chain.incompleteTimes.put(HEIGHT - 10, 1);
-        SyncSettings s = with(settings().withBackfill(-1, 100), 0, -1, 0);
+        SyncSettings s = with(backfill(HEIGHT - 100), 0, -1, 0);
 
         SyncLoop.Result r = run(s, Duration.ofMinutes(20));
 
@@ -292,15 +299,17 @@ class SyncLoopTest {
     }
 
     @Test
-    void aBlockThatNeverComesStopsBackfillButNotTheTail() {
+    void aBlockThatNeverComesIsRetriedEveryPauseWithoutStoppingAnything() {
         chain.alwaysIncomplete.add(HEIGHT - 10);
-        SyncSettings s = with(settings().withBackfill(-1, 100), 0, -1, 0);
+        SyncSettings s = with(backfill(HEIGHT - 100), 0, -1, 0);
 
         SyncLoop.Result r = run(s, Duration.ofMinutes(30));
 
         assertEquals(0, r.exitCode(), output());
         assertEquals(List.of(HEIGHT - 10), sink.gaps(HEIGHT - 100, HEIGHT));
-        assertTrue(output().contains("一个块也没写进去"), output());
+        long tries = chain.receiptRequests.stream().filter(n -> n == HEIGHT - 10).count();
+        assertTrue(tries >= 5 && tries <= 8, "每 5 分钟再试一次，不停也不狂试: " + tries);
+        assertTrue(output().contains("暂时取不到"), output());
         assertTrue(sink.committed.last() > HEIGHT + 500, "跟块照常");
     }
 
@@ -309,14 +318,174 @@ class SyncLoopTest {
         // 现实：块 HEIGHT-1000 以前数据源没有回执；配置却说从创世块起都有
         chain.noReceiptsBelow = HEIGHT - 1_000;
         chain.isBackfill = n -> n >= 0 && n < HEIGHT;
-        SyncSettings s = with(settings().withBackfill(HEIGHT - 100_000, -1), 0, -1, 0);
+        SyncSettings s = with(backfill(HEIGHT - 100_000), 0, -1, 0);
 
         run(s, Duration.ofHours(2));
 
         assertEquals(List.of(), sink.gaps(HEIGHT - 1_000, HEIGHT), "边界之后的照常补");
         long wasted = chain.receiptRequests.stream().filter(n -> n < HEIGHT - 1_000).count();
-        assertTrue(wasted <= SyncLoop.BACKFILL_FAILED_BATCH_LIMIT * 20, "连续几批全失败就停，白费的请求有上限: " + wasted);
+        // 连续 5 批全失败就暂停 5 分钟：两小时最多 25 次暂停 × 5 批 × 20 块
+        long limit = (2 * 60 / 5 + 1) * SyncLoop.BACKFILL_FAILED_BATCH_LIMIT * 20L;
+        assertTrue(wasted <= limit, "白费的请求有上限: " + wasted + " > " + limit);
         assertTrue(output().contains("回执边界配低了"), output());
+    }
+
+    // ------------------------------------------------------------------ 审查后补：缺口不能被孤立
+
+    @Test
+    void aGapLeftByTheCatchUpCapIsBackfilledEvenAcrossRestarts() {
+        sink.commitRange(HEIGHT - 60_000, HEIGHT - 57_600); // 停机两天：落后 57,600 块，超过追块上限
+        SyncSettings s = with(backfill(-1), 300_000, -1, 0);  // 每天 30 万次：半小时补不完，几小时能补完
+
+        SyncLoop.Result first = run(s, Duration.ofMinutes(30));
+        assertTrue(output().contains("中间的缺口由回填按额度补"), output());
+        assertFalse(sink.gaps(HEIGHT - 57_600, HEIGHT).isEmpty(), "30 分钟补不完");
+        ticker.advance(Duration.ofMinutes(1));
+        SyncLoop.Result second = run(s, Duration.ofHours(6));
+
+        assertEquals(0, first.exitCode(), output());
+        assertEquals(0, second.exitCode(), output());
+        assertEquals(List.of(), sink.gaps(HEIGHT - 60_000, sink.committed.last() + 1), "重启后接着补，补齐");
+        assertEquals(List.of(), sink.writtenTwice());
+        assertTrue(output().contains("回填完成"), output());
+    }
+
+    @Test
+    void blocksIngestedByHandDuringDowntimeDoNotHideTheGapBelowThem() {
+        sink.commitRange(HEIGHT - 5_000, HEIGHT - 4_000); // 上次 sync 停在这里
+        sink.commitRange(HEIGHT - 20, HEIGHT);            // 停机期间有人跑了 ingest --count 20
+
+        SyncLoop.Result r = run(backfill(-1), Duration.ofHours(1));
+
+        assertEquals(0, r.exitCode(), output());
+        assertEquals(List.of(), sink.gaps(HEIGHT - 5_000, HEIGHT), "停机缺口补上");
+        assertEquals(List.of(), sink.writtenTwice());
+    }
+
+    @Test
+    void backfillOnAnEmptyStoreHasNothingToDoUnlessToldWhereToStart() {
+        SyncLoop.Result r = run(backfill(-1), Duration.ofMinutes(5));
+
+        assertEquals(0, r.exitCode(), output());
+        assertTrue(output().contains("没有要补的缺口"), output());
+        assertEquals(HEIGHT, (long) sink.committed.first(), "只跟新块");
+    }
+
+    @Test
+    void backfillFromExtendsTheRangeBelowTheLowestCommittedBlock() {
+        sink.commitRange(HEIGHT - 100, HEIGHT - 50);
+        sink.commitRange(HEIGHT - 20, HEIGHT);
+
+        run(backfill(HEIGHT - 300), Duration.ofHours(1));
+
+        assertEquals(List.of(), sink.gaps(HEIGHT - 300, HEIGHT), "下界取 --backfill-from 和库里最小块里小的那个");
+    }
+
+    @Test
+    void aBackfillFromAboveTheLowestBlockDoesNotNarrowTheRange() {
+        sink.commitRange(HEIGHT - 300, HEIGHT - 290);
+        sink.commitRange(HEIGHT - 20, HEIGHT);
+
+        run(backfill(HEIGHT - 100), Duration.ofHours(1));
+
+        assertEquals(List.of(), sink.gaps(HEIGHT - 300, HEIGHT), "库里已有范围内的缺口照样补");
+    }
+
+    // ------------------------------------------------------------------ 审查后补：暂时的故障不该让 sync 停下
+
+    @Test
+    void aProviderOutageStallsTheTailButDoesNotStopIt() {
+        chain.outageFrom = Duration.ofSeconds(4);
+        chain.outageUntil = Duration.ofSeconds(24);
+
+        SyncLoop.Result r = run(settings(), Duration.ofMinutes(5));
+
+        assertEquals(0, r.exitCode(), output());
+        assertEquals(List.of(), sink.gaps(HEIGHT, sink.committed.last() + 1), "卡住期间的块恢复后补上");
+        assertTrue(sink.committed.last() >= chain.latest() - 1, "故障过后追上: " + sink.committed.last());
+        assertTrue(output().contains("跟块恢复"), output());
+    }
+
+    @Test
+    void aLongOutageIsPolledLessAndLessOften() {
+        chain.outageFrom = Duration.ofSeconds(4);
+        chain.outageUntil = Duration.ofHours(2);
+
+        SyncLoop.Result r = run(settings(), Duration.ofHours(1));
+
+        assertEquals(0, r.exitCode(), output());
+        // 不退避的话每 3 秒问一次，一小时 1,200 次；退避到最多每分钟一次后约 60 次
+        assertTrue(chain.requests <= 100, "卡住时要退避: " + chain.requests);
+        assertTrue(output().contains("跟块卡了"), output());
+    }
+
+    @Test
+    void aNodeErrorOnAnOldBlockOnlyFailsThatBlockInBackfill() {
+        chain.nodeErrorReceipts.add(HEIGHT - 10);
+        SyncSettings s = with(backfill(HEIGHT - 100), 0, -1, 0);
+
+        SyncLoop.Result r = run(s, Duration.ofMinutes(30));
+
+        assertEquals(0, r.exitCode(), output());
+        assertEquals(List.of(HEIGHT - 10), sink.gaps(HEIGHT - 100, HEIGHT), "其他块照常补");
+        assertTrue(sink.committed.last() > HEIGHT + 500, "跟块照常");
+    }
+
+    @Test
+    void aDataErrorInBackfillStopsOnlyBackfillAndTheStatusKeepsSayingWhy() {
+        sink.poison.add(HEIGHT - 10);
+        SyncSettings s = with(backfill(HEIGHT - 100), 0, -1, 0);
+
+        SyncLoop.Result r = run(s, Duration.ofMinutes(30));
+
+        assertEquals(0, r.exitCode(), output());
+        assertTrue(sink.committed.last() > HEIGHT + 500, "跟块照常");
+        String o = output();
+        assertTrue(o.contains("⚠ 回填停止"), o);
+        String lastStatus = o.substring(o.lastIndexOf("回填："));
+        assertTrue(lastStatus.contains("解析器没见过"), "之后的状态行要一直带着停止原因: " + lastStatus);
+    }
+
+    @Test
+    void aShortOutageInBackfillPausesItInsteadOfStoppingItForGood() {
+        for (long n = HEIGHT - 100; n < HEIGHT; n++) {
+            chain.incompleteTimes.put(n, 1); // 每块第一次都取不全：5 批连着失败
+        }
+        SyncSettings s = with(backfill(HEIGHT - 100), 0, -1, 0);
+
+        SyncLoop.Result r = run(s, Duration.ofMinutes(30));
+
+        assertEquals(0, r.exitCode(), output());
+        assertEquals(List.of(), sink.gaps(HEIGHT - 100, HEIGHT), "暂停一会儿后再试，补齐: " + output());
+    }
+
+    @Test
+    void failuresBetweenSuccessesDoNotCountAsInARow() {
+        // 隔一批失败一批：失败从来不连续，不能触发「连续几批失败就暂停」
+        for (long n = HEIGHT - 200; n < HEIGHT; n++) {
+            if ((HEIGHT - 1 - n) / 20 % 2 == 0) {
+                chain.incompleteTimes.put(n, 1);
+            }
+        }
+        SyncSettings s = with(backfill(HEIGHT - 200), 0, -1, 0);
+
+        run(s, Duration.ofMinutes(30));
+
+        assertFalse(output().contains("批一个块都没取到"), output());
+        assertEquals(List.of(), sink.gaps(HEIGHT - 200, HEIGHT), output());
+    }
+
+    @Test
+    void storeRetriesDoubleTheWaitUpToOneMinute() {
+        sink.unavailableTimes = 9;
+
+        SyncLoop.Result r = run(settings(), Duration.ofMinutes(10));
+
+        assertEquals(0, r.exitCode(), output());
+        String o = output();
+        assertTrue(o.contains("第 1 次），5 秒后"), o);
+        assertTrue(o.contains("第 4 次），40 秒后"), o);
+        assertTrue(o.contains("第 9 次），60 秒后"), "等待翻倍，最多 1 分钟: " + o);
     }
 
     // ------------------------------------------------------------------ 内部交易检查
@@ -337,7 +506,7 @@ class SyncLoopTest {
     void backfillStopsWhenItCrossesAnUnconfiguredInternalTxBoundary() {
         // ZAN 的情况：块 HEIGHT-300 以前没记内部交易，但配置漏了 node.history.internal-tx-from-block
         chain.noInternalBelow = HEIGHT - 300;
-        SyncSettings s = with(settings().withBackfill(-1, 2_000), 0, -1, 100);
+        SyncSettings s = with(backfill(HEIGHT - 2_000), 0, -1, 100);
 
         SyncLoop.Result r = run(s, Duration.ofHours(1));
 
@@ -351,7 +520,7 @@ class SyncLoopTest {
     void internalTxCheckIgnoresBlocksTheConfigSaysAreNotRecorded() {
         chain.noInternalBelow = HEIGHT - 300;
         chain.coverage = new HistoryCoverage(0, HEIGHT - 300);
-        SyncSettings s = with(settings().withBackfill(-1, 2_000), 0, -1, 100);
+        SyncSettings s = with(backfill(HEIGHT - 2_000), 0, -1, 100);
 
         run(s, Duration.ofHours(1));
 
@@ -379,9 +548,9 @@ class SyncLoopTest {
     }
 
     @Test
-    void canaryIsCheckedHourlyAndAChangedCountIsOnlyAWarning() {
+    void canaryIsCheckedHourlyAndPrintsTheCountEachTime() {
         chain.canaryBlock = 1234;
-        // 启动时 1 条，之后变成 2 条（比如服务商换成了开 featured 的后端）
+        // 启动时 1 条，之后变成 2 条（比如服务商换成了开 featured 的后端）：条数打在日志里，人能看到
         chain.canaryReceiptsLater = List.of(FakeChain.receipts(1234, true).get(0),
                 withTwoInternal(FakeChain.receipts(1234, true).get(1)));
 
@@ -389,19 +558,40 @@ class SyncLoopTest {
 
         assertEquals(0, r.exitCode(), output());
         assertEquals(3, chain.canaryCalls, "启动时、第 60 分钟、第 120 分钟");
-        assertTrue(output().contains("从 1 条变成 2 条"), output());
+        assertTrue(output().contains("金丝雀块 1234：1 条内部交易"), output());
+        assertTrue(output().contains("金丝雀块 1234：2 条内部交易"), output());
     }
 
     @Test
-    void canaryWithEmptyReceiptsIsToleratedTwiceThenStops() {
+    void canaryWithEmptyReceiptsIsOnlyAWarning() {
+        // 回执是空的：这时什么错的数据都写不进库（新块回执不全也会卡住），只是这次查不了
         chain.canaryBlock = 1234;
         chain.canaryReceipts = List.of();
 
         SyncLoop.Result r = run(with(settings(), 0, 1234, 0), Duration.ofHours(4));
 
-        assertEquals(1, r.exitCode());
-        assertTrue(r.reason().contains("连续 3 次回执是空的"), r.reason());
-        assertTrue(sink.committed.size() >= 2_000, "前两次只警告，跟块照常（两小时约 2,400 块）: " + sink.committed.size());
+        assertEquals(0, r.exitCode(), output());
+        assertTrue(output().contains("这次取不到"), output());
+        assertTrue(sink.committed.size() >= 4_700, "跟块照常（4 小时约 4,800 块）: " + sink.committed.size());
+    }
+
+    @Test
+    void canaryWithPartialReceiptsIsRetriedLaterInsteadOfStopping() {
+        chain.canaryBlock = 1234;
+        chain.canaryReceipts = FakeChain.receipts(1234, true).subList(0, 1); // 少了带内部交易的那条
+
+        SyncLoop.Result r = run(with(settings(), 0, 1234, 0), Duration.ofMinutes(5));
+
+        assertEquals(0, r.exitCode(), output());
+        assertTrue(output().contains("这次取不到"), output());
+    }
+
+    @Test
+    void canaryAboveTheChainHeadIsAConfigError() {
+        SyncLoop.Result r = run(with(settings(), 0, HEIGHT + 1_000, 0), Duration.ofMinutes(1));
+
+        assertEquals(1, r.exitCode(), output());
+        assertTrue(r.reason().contains("配置错误"), r.reason());
     }
 
     @Test

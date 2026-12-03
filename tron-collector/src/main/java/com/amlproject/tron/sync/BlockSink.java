@@ -35,6 +35,9 @@ public interface BlockSink {
     /** 已提交的最大块号；库是空的时返回 empty。 */
     OptionalLong maxCommitted();
 
+    /** 已提交的最小块号；库是空的时返回 empty。回填默认补到这里：库里已有范围内的缺口一定会补上。 */
+    OptionalLong minCommitted();
+
     /** 重算已经完整的 UTC 天的日汇总。没有汇总的实现什么也不做。 */
     void refreshRollups();
 

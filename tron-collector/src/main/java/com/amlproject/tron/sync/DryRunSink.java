@@ -13,6 +13,7 @@ import java.util.TreeSet;
 /**
  * sync --dry-run 用：照常取数据、解析成转账，但不写库。用来在没有 ClickHouse 的机器上检查
  * 数据源、跟块节奏、额度消耗和解析是否正常。已处理的块只记在内存里，进程退出就忘了，所以每次都从最新块开始跟。
+ * 内存没有上限（每块一个 Long），只适合跑几小时验证，不适合不限额回填几千万块。
  */
 public final class DryRunSink implements BlockSink {
 
@@ -44,6 +45,11 @@ public final class DryRunSink implements BlockSink {
     @Override
     public OptionalLong maxCommitted() {
         return done.isEmpty() ? OptionalLong.empty() : OptionalLong.of(done.last());
+    }
+
+    @Override
+    public OptionalLong minCommitted() {
+        return done.isEmpty() ? OptionalLong.empty() : OptionalLong.of(done.first());
     }
 
     @Override

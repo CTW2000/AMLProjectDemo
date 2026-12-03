@@ -470,6 +470,59 @@ class HttpTronNodeClientTest {
     }
 
     @Test
+    void anEmptyNowBlockMeansTryAgainLaterInBothModes() {
+        // 服务商某台后端节点还没同步好时 getnowblock 回 {}：和确认数模式一样当「稍后再取」，不是要人看的错
+        reply("/walletsolidity/getnowblock", Reply.ok("{}"));
+        try (var c = client(null, 3)) {
+            assertThrows(IncompleteDataException.class, c::latestSolidifiedBlock);
+        }
+    }
+
+    @Test
+    void aResponseThatStallsHalfwayIsCutOffByTheRequestTimeoutAndRetried() throws Exception {
+        // Mac 实测：服务商发了响应头和一部分内容后停住，HttpRequest.timeout 管不到读内容这一段，sync 卡了 4 分半。
+        // 这里假节点第一次只发 7 个字节就停 6 秒，请求超时是 1 秒：应该 1 秒左右放弃、重试，第二次拿到块
+        String body = fixture("block-two-txs.json");
+        java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+        HttpServer stalling = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        stalling.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
+        stalling.createContext("/", ex -> {
+            ex.getRequestBody().readAllBytes();
+            byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+            ex.sendResponseHeaders(200, bytes.length);
+            try (OutputStream os = ex.getResponseBody()) {
+                int from = 0;
+                if (calls.incrementAndGet() == 1) {
+                    os.write(bytes, 0, 7);
+                    os.flush();
+                    try {
+                        Thread.sleep(6_000);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    from = 7;
+                }
+                os.write(bytes, from, bytes.length - from);
+            } catch (IOException clientGaveUp) {
+                // 客户端超时后断开，写不进去是预期的
+            }
+        });
+        stalling.start();
+        String url = "http://127.0.0.1:" + stalling.getAddress().getPort();
+        try (var c = new HttpTronNodeClient(new HttpTronNodeClient.Settings(url + "/", url, null, "TRON-PRO-API-KEY",
+                Duration.ofSeconds(1), Duration.ofSeconds(1), 3, 1000, Duration.ofMillis(200)))) {
+            long t0 = System.nanoTime();
+            Block b = c.getBlock(78124999).orElseThrow();
+            long ms = (System.nanoTime() - t0) / 1_000_000;
+            assertEquals(78124999L, b.number());
+            assertEquals(2, calls.get(), "第一次超时后重试");
+            assertTrue(ms < 4_500, "不能等到服务端自己断开（6 秒）: " + ms + " 毫秒");
+        } finally {
+            stalling.stop(0);
+        }
+    }
+
+    @Test
     void confirmationsModeLatestBlockAsksTheHeadThenFetchesTheBlock() throws IOException {
         reply("/wallet/getnowblock", Reply.ok(nowBlock(78125019)));
         reply("/wallet/getblockbynum", Reply.ok(fixture("block-two-txs.json")));

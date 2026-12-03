@@ -9,13 +9,13 @@ import com.amlproject.tron.store.ClickHouseClient;
 import com.amlproject.tron.store.ClickHouseException;
 import com.amlproject.tron.store.ClickHouseWriter;
 import com.amlproject.tron.store.DailyRollup;
+import com.amlproject.tron.store.RollupCommand;
 import com.amlproject.tron.store.Schema;
 import com.amlproject.tron.store.StoreConfig;
 import com.amlproject.tron.store.WriterLock;
 
 import java.io.IOException;
 import java.io.PrintStream;
-import java.time.LocalDate;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.OptionalLong;
@@ -33,8 +33,6 @@ import java.util.TreeSet;
  */
 public final class ClickHouseSink implements BlockSink, AutoCloseable {
 
-    /** {@link ClickHouseWriter#committed} 一次最多查这么多块号。 */
-    static final long MAX_COMMITTED_RANGE = 1_000_000;
     /** 每次重算日汇总最多算几天，免得一次占太久（回填一天只补约 3 天的链，够追上）。 */
     static final int ROLLUP_MAX_DAYS = 7;
 
@@ -99,8 +97,8 @@ public final class ClickHouseSink implements BlockSink, AutoCloseable {
     public SortedSet<Long> committed(long fromInclusive, long toExclusive) {
         SortedSet<Long> all = new TreeSet<>();
         try {
-            for (long lo = fromInclusive; lo < toExclusive; lo += MAX_COMMITTED_RANGE) {
-                all.addAll(writer.committed(lo, Math.min(toExclusive, lo + MAX_COMMITTED_RANGE)));
+            for (long lo = fromInclusive; lo < toExclusive; lo += ClickHouseWriter.MAX_RANGE) {
+                all.addAll(writer.committed(lo, Math.min(toExclusive, lo + ClickHouseWriter.MAX_RANGE)));
             }
         } catch (ClickHouseException e) {
             throw new StoreUnavailableException(e.getMessage(), e);
@@ -117,20 +115,22 @@ public final class ClickHouseSink implements BlockSink, AutoCloseable {
         }
     }
 
-    /** 把块已写全、但没算过或过期的天重算一遍，最多 {@link #ROLLUP_MAX_DAYS} 天。只在真的算了时打印。 */
+    @Override
+    public OptionalLong minCommitted() {
+        try {
+            return writer.minCommitted();
+        } catch (ClickHouseException e) {
+            throw new StoreUnavailableException(e.getMessage(), e);
+        }
+    }
+
+    /**
+     * 和 rollup 命令一样：把块已写全、但没算过或过期的天重算一遍，最多 {@link #ROLLUP_MAX_DAYS} 天；
+     * 不能算的天说出原因（还没写完、明细对不上要 --reingest），不能静默跳过。
+     */
     @Override
     public void refreshRollups() {
-        int done = 0;
-        for (LocalDate day : rollup.staleDays()) {
-            if (done >= ROLLUP_MAX_DAYS) {
-                break;
-            }
-            if (rollup.coverage(day).complete()) {
-                DailyRollup.Result r = rollup.rollup(day);
-                out.printf("日汇总：%s（UTC）块 %,d – %,d，%,d 行%n", r.day(), r.firstBlock(), r.lastBlock(), r.rows());
-                done++;
-            }
-        }
+        new RollupCommand(rollup, out).run(null, ROLLUP_MAX_DAYS);
     }
 
     @Override
