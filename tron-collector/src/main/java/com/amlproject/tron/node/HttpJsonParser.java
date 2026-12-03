@@ -6,6 +6,17 @@ import com.amlproject.tron.node.model.TransactionInfo;
 import com.amlproject.tron.node.model.TransactionInfo.CallValue;
 import com.amlproject.tron.node.model.TransactionInfo.InternalTransaction;
 import com.amlproject.tron.node.model.TransactionInfo.Log;
+import com.amlproject.tron.node.model.contract.AccountCreateContract;
+import com.amlproject.tron.node.model.contract.Contract;
+import com.amlproject.tron.node.model.contract.CreateSmartContract;
+import com.amlproject.tron.node.model.contract.DelegateResourceContract;
+import com.amlproject.tron.node.model.contract.FreezeBalanceV2Contract;
+import com.amlproject.tron.node.model.contract.OtherContract;
+import com.amlproject.tron.node.model.contract.TransferAssetContract;
+import com.amlproject.tron.node.model.contract.TransferContract;
+import com.amlproject.tron.node.model.contract.TriggerSmartContract;
+import com.amlproject.tron.node.model.contract.UnDelegateResourceContract;
+import com.amlproject.tron.node.model.contract.UnfreezeBalanceV2Contract;
 import com.fasterxml.jackson.databind.JsonNode;
 
 import java.util.ArrayList;
@@ -19,13 +30,13 @@ import java.util.Optional;
  * 例如创世块（0 号块）的 JSON 里没有 number 字段，手续费为 0 的回执里没有 fee 字段。
  * 所以这里读数字一律用「缺省按 0 处理」。
  */
-final class HttpJsonParser {
+public final class HttpJsonParser {
 
     private HttpJsonParser() {
     }
 
     /** 解析一个区块；节点对不存在的块返回 {}，此时得到 empty。 */
-    static Optional<Block> parseBlock(JsonNode node) {
+    public static Optional<Block> parseBlock(JsonNode node) {
         if (node == null || !node.isObject() || !node.has("block_header")) {
             return Optional.empty();
         }
@@ -56,13 +67,67 @@ final class HttpJsonParser {
     static Transaction parseTransaction(JsonNode tx, int index) {
         JsonNode contract = tx.path("raw_data").path("contract").path(0);
         JsonNode ret = tx.path("ret").path(0);
-        JsonNode parameter = contract.path("parameter").path("value");
+        String type = text(contract, "type");
         return new Transaction(
                 text(tx, "txID"),
                 index,
-                text(contract, "type"),
                 text(ret, "contractRet"),
-                parameter.isMissingNode() ? null : parameter);
+                parseContract(type == null ? "UNKNOWN" : type, contract.path("parameter").path("value")));
+    }
+
+    /**
+     * 按交易类型解析参数。字段名来自 java-tron 的 protobuf 定义（core/contract/*.proto）。
+     * 再提醒一次：值为默认值的字段会被省略，所以 amount 缺失就是 0，resource 缺失就是 BANDWIDTH（枚举的第 0 个值）。
+     */
+    static Contract parseContract(String type, JsonNode v) {
+        String owner = text(v, "owner_address");
+        return switch (type) {
+            case "TransferContract" -> new TransferContract(owner, text(v, "to_address"), v.path("amount").asLong(0));
+            case "TransferAssetContract" -> new TransferAssetContract(owner, text(v, "to_address"),
+                    decodeAssetName(text(v, "asset_name")), v.path("amount").asLong(0));
+            case "TriggerSmartContract" -> new TriggerSmartContract(owner, text(v, "contract_address"),
+                    text(v, "data"), v.path("call_value").asLong(0), v.path("call_token_value").asLong(0),
+                    v.path("token_id").asLong(0));
+            case "CreateSmartContract" -> new CreateSmartContract(owner,
+                    v.path("new_contract").path("call_value").asLong(0), v.path("call_token_value").asLong(0),
+                    v.path("token_id").asLong(0));
+            case "DelegateResourceContract" -> new DelegateResourceContract(owner, text(v, "receiver_address"),
+                    resource(v), v.path("balance").asLong(0), v.path("lock").asBoolean(false),
+                    v.path("lock_period").asLong(0));
+            case "UnDelegateResourceContract" -> new UnDelegateResourceContract(owner, text(v, "receiver_address"),
+                    resource(v), v.path("balance").asLong(0));
+            case "AccountCreateContract" -> new AccountCreateContract(owner, text(v, "account_address"));
+            case "FreezeBalanceV2Contract" -> new FreezeBalanceV2Contract(owner, v.path("frozen_balance").asLong(0),
+                    resource(v));
+            case "UnfreezeBalanceV2Contract" -> new UnfreezeBalanceV2Contract(owner,
+                    v.path("unfreeze_balance").asLong(0), resource(v));
+            default -> new OtherContract(type, owner);
+        };
+    }
+
+    private static String resource(JsonNode v) {
+        String r = text(v, "resource");
+        return r == null ? "BANDWIDTH" : r;
+    }
+
+    /**
+     * TRC10 的 asset_name 在 JSON 里是十六进制编码的字节，内容是代币 ID 的字符串。
+     * 例如 "31303032303030" 解码后是 "1002000"。解不开（不是合法十六进制）时原样返回，交给上层统计异常。
+     */
+    static String decodeAssetName(String hex) {
+        return decodeHexText(hex);
+    }
+
+    /** 十六进制编码的 UTF-8 文本解码；不是合法十六进制时原样返回。 */
+    static String decodeHexText(String hex) {
+        if (hex == null) {
+            return null;
+        }
+        try {
+            return new String(java.util.HexFormat.of().parseHex(hex), java.nio.charset.StandardCharsets.UTF_8);
+        } catch (IllegalArgumentException e) {
+            return hex;
+        }
     }
 
     /**
@@ -72,7 +137,7 @@ final class HttpJsonParser {
      * 光看回执区分不了，所以要和块里的交易数对账，见 {@link BlockWithReceipts}。
      * 其他形状（例如 {"code":"SERVER_BUSY"}）一律当错误，不能当成「没有数据」静默吞掉。
      */
-    static List<TransactionInfo> parseTransactionInfos(JsonNode node) {
+    public static List<TransactionInfo> parseTransactionInfos(JsonNode node) {
         List<TransactionInfo> list = new ArrayList<>();
         if (node != null && node.isObject() && node.isEmpty()) {
             return list;
@@ -108,20 +173,26 @@ final class HttpJsonParser {
                     text(it, "caller_address"),
                     text(it, "transferTo_address"),
                     values,
-                    text(it, "note"),
+                    decodeHexText(text(it, "note")), // "63616c6c" → "call"
                     it.path("rejected").asBoolean(false)));
         }
 
+        JsonNode receipt = info.path("receipt");
         return new TransactionInfo(
                 text(info, "id"),
                 info.path("blockNumber").asLong(0),
                 info.path("blockTimeStamp").asLong(0),
                 info.path("fee").asLong(0),
                 "FAILED".equals(text(info, "result")),
-                text(info.path("receipt"), "result"),
+                text(receipt, "result"),
                 text(info, "contract_address"),
                 logs,
-                internals);
+                internals,
+                new TransactionInfo.Resources(
+                        receipt.path("energy_usage_total").asLong(0),
+                        receipt.path("energy_fee").asLong(0),
+                        receipt.path("net_usage").asLong(0),
+                        receipt.path("net_fee").asLong(0)));
     }
 
     /** 读文本字段；字段不存在时返回 null（而不是 Jackson 默认的空串），便于区分「没有」和「空」。 */

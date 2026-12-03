@@ -1,0 +1,38 @@
+{
+  "blockID" : "0000000005468d7e17e328097ebc4bab7bd0aa5384d86b30dc4461d93be5cac5",
+  "block_header" : {
+    "raw_data" : {
+      "timestamp" : 1796203869000,
+      "txTrieRoot" : "8412196fd7dcdd2ca270c483e5837ba900e95cc031bd2ec7033fa2b07d1efce7",
+      "parentHash" : "0000000005468d7dae97ae7a8bd6c058204a0a98a5388c47a1aabda51efcec26",
+      "number" : 88509822,
+      "witness_address" : "41b3aa61148f308db8c010efeeeab52003a84bfb19",
+      "version" : 39
+    },
+    "witness_signature" : "3ca03936d221f166dd14293b9d576e00c154352438c9640ed301e10bd2f7e3835f16e69e8e8d9230253f17f4857fc774ce2fe669c162421e48032cd0a1cf3af000"
+  },
+  "transactions" : [ {
+    "raw_data" : {
+      "ref_block_bytes" : "8d7a",
+      "ref_block_hash" : "96ef8c21d11978ba",
+      "expiration" : 1796203917000,
+      "contract" : [ {
+        "parameter" : {
+          "value" : {
+            "owner_address" : "410f0c74a57d86e47c17c30b4a35842284c81e9496",
+            "frozen_balance" : 5000000000
+          },
+          "type_url" : "type.googleapis.com/protocol.FreezeBalanceV2Contract"
+        },
+        "type" : "FreezeBalanceV2Contract"
+      } ],
+      "timestamp" : 1796203857000
+    },
+    "signature" : [ "e5a3c539c149b436ebc30018c102f56575edfcd2d3f86a3fdefed1931486d7318200505e7a064b4f0d709afb8637e19d3fd35c3344b8c7c9f3c5c643d3421ce501" ],
+    "ret" : [ {
+      "contractRet" : "SUCCESS"
+    } ],
+    "raw_data_hex" : "0a028d7a220896ef8c21d11978ba40c8dde2b0a3345a59083612550a34747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e467265657a6542616c616e63655632436f6e7472616374121d0a15410f0c74a57d86e47c17c30b4a35842284c81e94961080e497d01270e888dfb0a334",
+    "txID" : "e3b7ce52b52a0313aafe5f448cccbcbfca5c0cd9caf5ffd60ea7684365e33ca2"
+  } ]
+}

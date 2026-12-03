@@ -15,20 +15,19 @@ tron-collector/     第一层的采集程序（Java 21 + Maven）
   src/main/java/    程序代码
   src/test/java/    单元测试
   config/           本地配置模板（你的 API Key 放这里，不提交）
-docs/               每个阶段的学习笔记（中文）
 ```
 
 ## 当前进度：第一层分 5 个阶段
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| 0 | 工程骨架、取块接口、TronGrid 实现、`probe` 体检命令 | 代码完成，待在真实节点上验证 |
-| 1 | 解析：TRX、TRC10、TRC20（USDT 等）、内部交易 → 统一转账记录 | 未开始 |
+| 0 | 工程骨架、取块接口、HTTP 节点实现、`probe` 体检命令 | 完成（ZAN 实测通过） |
+| 1 | 解析：TRX、TRC10、TRC20（USDT 等）、内部交易 → 统一转账记录；真实交易逐笔对照 Tronscan | 待你审阅 |
 | 2 | ClickHouse 建表与写入，保证每个块只写一次 | 未开始 |
 | 3 | 实时追尾最新固化块 + 回填最近 N 天；限流、重试、断点续跑 | 未开始 |
 | 4 | 数据质量：块号连续性、USDT 余额对账、监控 | 未开始 |
 
-现阶段数据来自第三方节点服务商 TronGrid；自建节点就绪后改配置即可切换。
+现阶段数据来自第三方节点服务商 ZAN（免费版）；自建节点就绪后改配置即可切换。
 
 ## 快速开始
 
@@ -36,10 +35,12 @@ docs/               每个阶段的学习笔记（中文）
 
 ```bash
 cd tron-collector
-cp config/local.properties.example config/local.properties   # 然后编辑它，填入 TronGrid API Key
+cp config/local.properties.example config/local.properties   # 然后编辑它，填入服务商地址和 Key
 mvn package                                                   # 编译 + 跑单元测试 + 打包
 java -jar target/tron-collector.jar probe                     # 体检：连节点、取块、取回执
+java -jar target/tron-collector.jar parse                     # 解析最新固化块，打印转账统计和样例
 ```
 
-详细步骤和每一步在做什么，见 [docs/stage-0-skeleton-and-probe.md](docs/stage-0-skeleton-and-probe.md)。
-每个阶段的独立审查记录在 [docs/reviews/](docs/reviews/)。
+每个阶段做了什么、要懂的概念、怎么验证的、独立审查发现了什么，都整理在一份文档里：
+[AML 平台：阶段 0–1 汇总](https://claude.ai/artifact/RvyFhbWhUyQZzfuzw5vmnJ)（claude.ai 上的私有文档）。
+仓库里不再单独放学习笔记和审查记录，以后的阶段也加到这份文档里。

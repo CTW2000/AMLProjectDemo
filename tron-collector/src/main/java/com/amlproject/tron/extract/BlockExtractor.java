@@ -1,0 +1,356 @@
+package com.amlproject.tron.extract;
+
+import com.amlproject.tron.address.TronAddress;
+import com.amlproject.tron.node.BlockWithReceipts;
+import com.amlproject.tron.node.HistoryCoverage;
+import com.amlproject.tron.node.model.Block;
+import com.amlproject.tron.node.model.Transaction;
+import com.amlproject.tron.node.model.TransactionInfo;
+import com.amlproject.tron.node.model.TransactionInfo.CallValue;
+import com.amlproject.tron.node.model.TransactionInfo.InternalTransaction;
+import com.amlproject.tron.node.model.TransactionInfo.Log;
+import com.amlproject.tron.node.model.contract.AccountCreateContract;
+import com.amlproject.tron.node.model.contract.Contract;
+import com.amlproject.tron.node.model.contract.CreateSmartContract;
+import com.amlproject.tron.node.model.contract.DelegateResourceContract;
+import com.amlproject.tron.node.model.contract.FreezeBalanceV2Contract;
+import com.amlproject.tron.node.model.contract.OtherContract;
+import com.amlproject.tron.node.model.contract.TransferAssetContract;
+import com.amlproject.tron.node.model.contract.TransferContract;
+import com.amlproject.tron.node.model.contract.TriggerSmartContract;
+import com.amlproject.tron.node.model.contract.UnDelegateResourceContract;
+import com.amlproject.tron.node.model.contract.UnfreezeBalanceV2Contract;
+
+import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+
+/**
+ * 把「块 + 回执」解析成交易摘要和转账。这是第一层数据的核心逻辑，规则如下：
+ *
+ * <ol>
+ *   <li><b>只有成功的交易才产生转账。</b>失败交易（回执 result=FAILED，或 contractRet 不是 SUCCESS）只记摘要。</li>
+ *   <li><b>TRX：</b>TransferContract 的 amount；以及调用或部署合约时附带的 call_value（调用方 → 合约）。</li>
+ *   <li><b>TRC10：</b>TransferAssetContract；以及调用或部署合约时附带的 call_token_value（调用方 → 合约）。</li>
+ *   <li><b>TRC20：</b>回执日志里的 Transfer(from, to, value) 事件。代币就是<b>发出事件的合约</b>，
+ *       所以假 USDT 合约发的事件不会被当成真 USDT。金额为 0 的也保留：零金额转账是「地址投毒」诈骗的典型手法。</li>
+ *   <li><b>内部交易：</b>合约执行中转出的 TRX/TRC10，只认 note 为 call、create、suicide 的（真正的转账），
+ *       跳过被回滚的（rejected）和金额为 0 的（只是调用，没转钱）。质押、代理等资源操作也会以内部交易的形式出现
+ *       （节点开了 vm.saveFeaturedInternalTx 时），它们的金额不是转账，只计数。</li>
+ * </ol>
+ *
+ * <p>解析不了的东西不丢、不猜，记进 {@link ExtractionStats}。数据本身自相矛盾时（如 TRX 转账没有收款人）直接抛异常，
+ * 让这个块失败重试，而不是写入一条残缺的数据。
+ */
+public final class BlockExtractor {
+
+    /** Transfer(address,address,uint256) 事件签名的 Keccak-256 哈希，所有 TRC20/ERC20 代币都一样。 */
+    public static final String TRANSFER_TOPIC = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+
+    /** 内部交易里真正转移了钱的操作（java-tron 默认只保存这几种）。suicide 是合约自毁时把余额转给继承人。 */
+    static final Set<String> TRANSFER_NOTES = Set.of("call", "create", "suicide",
+            "withdrawExpireUnfreezeWhileSuiciding");
+
+    /**
+     * 不是转账的内部操作（java-tron Program.java 里的质押、代理、投票、领奖励），金额是质押或代理的数量。
+     * 按前缀匹配，如 delegateResourceOfEnergy、freezeBalanceV2ForBandwidth。
+     */
+    static final List<String> NON_TRANSFER_NOTE_PREFIXES = List.of("freezeFor", "unfreezeFor", "freezeBalanceV2For",
+            "unfreezeBalanceV2For", "delegateResourceOf", "unDelegateResourceOf", "withdrawExpireUnfreeze",
+            "cancelAllUnfreezeV2", "voteWitness", "withdrawReward");
+
+    /**
+     * 会动钱、但还没解析成转账的系统交易类型（2018–2020 年较多）。parse 遇到时会提醒，以后回填那段历史前要补上。
+     * 参与 TRC10 发行（买币）、Bancor 交易所、链上挂单、匿名转账。
+     */
+    public static final Set<String> UNPARSED_TYPES_THAT_MOVE_VALUE = Set.of("ParticipateAssetIssueContract",
+            "ExchangeCreateContract", "ExchangeInjectContract", "ExchangeWithdrawContract",
+            "ExchangeTransactionContract", "MarketSellAssetContract", "ShieldedTransferContract");
+
+    private static final Comparator<Transfer> ORDER = Comparator.comparingInt(Transfer::txIndex)
+            .thenComparing(Transfer::type)
+            .thenComparingInt(Transfer::logIndex);
+
+    private final HistoryCoverage coverage;
+
+    /** 认为数据源从创世块起什么都有（测试、自建节点）。 */
+    public BlockExtractor() {
+        this(HistoryCoverage.FULL);
+    }
+
+    /** @param coverage 数据源的历史从哪个块开始完整，用来标记「这个块的内部交易拿不到」 */
+    public BlockExtractor(HistoryCoverage coverage) {
+        this.coverage = coverage;
+    }
+
+    public BlockExtraction extract(BlockWithReceipts input) {
+        Block block = input.block();
+        List<Transaction> txs = block.transactions();
+        List<TransactionInfo> receipts = input.receipts();
+
+        List<TxSummary> summaries = new ArrayList<>(txs.size());
+        List<Transfer> transfers = new ArrayList<>();
+        Map<String, Integer> unparsed = new TreeMap<>();
+        int failed = 0;
+        int[] logProblems = new int[2]; // [0] NFT 转账，[1] 格式不对
+        Map<String, Integer> nonTransferInternals = new TreeMap<>();
+
+        for (int i = 0; i < txs.size(); i++) {
+            Transaction tx = txs.get(i);
+            TransactionInfo info = receipts.get(i);
+            Ctx ctx = new Ctx(block.number(), block.timestampMs(), tx.txId(), tx.indexInBlock());
+            boolean success = isSuccess(tx, info);
+            summaries.add(summary(ctx, tx, info, success));
+            if (tx.contract() instanceof OtherContract other) {
+                unparsed.merge(other.type(), 1, Integer::sum);
+            }
+            if (!success) {
+                failed++;
+                continue;
+            }
+            mainTransfers(ctx, tx.contract(), info, transfers);
+            trc20Transfers(ctx, info.logs(), transfers, logProblems);
+            internalTransfers(ctx, info.internalTransactions(), transfers, nonTransferInternals);
+        }
+
+        transfers.sort(ORDER);
+        Map<TransferType, Integer> byType = new EnumMap<>(TransferType.class);
+        for (TransferType t : TransferType.values()) {
+            byType.put(t, 0);
+        }
+        for (Transfer t : transfers) {
+            byType.merge(t.type(), 1, Integer::sum);
+        }
+        return new BlockExtraction(block.number(), block.blockId(), block.parentHash(), block.timestampMs(),
+                summaries, transfers, coverage.hasInternalTx(block.number()),
+                new ExtractionStats(byType, failed, logProblems[0], logProblems[1], unparsed, nonTransferInternals));
+    }
+
+    /** 一笔交易的定位信息，生成转账时每条都要带上。 */
+    private record Ctx(long blockNumber, long blockTimeMs, String txHash, int txIndex) {
+        Transfer transfer(int logIndex, TransferType type, String token, String from, String to, BigInteger amount) {
+            return new Transfer(blockNumber, blockTimeMs, txHash, txIndex, logIndex, type, token, from, to, amount);
+        }
+
+        String where() {
+            return "块 " + blockNumber + " 交易 " + txHash;
+        }
+    }
+
+    /**
+     * 成功的判断：回执说失败就是失败；否则看 contractRet。
+     * 系统合约（转账、代理等）能进块就说明执行成功了，老块里 contractRet 可能缺失或是 DEFAULT，也算成功。
+     */
+    static boolean isSuccess(Transaction tx, TransactionInfo info) {
+        if (info.failed()) {
+            return false;
+        }
+        String ret = tx.contractRet();
+        return ret == null || "SUCCESS".equals(ret) || "DEFAULT".equals(ret);
+    }
+
+    private static void mainTransfers(Ctx ctx, Contract contract, TransactionInfo info, List<Transfer> out) {
+        switch (contract) {
+            case TransferContract c -> out.add(ctx.transfer(-1, TransferType.TRX, Transfer.TRX,
+                    required(c.ownerAddress(), "付款人", ctx), required(c.toAddress(), "收款人", ctx),
+                    amount(c.amount(), ctx)));
+            case TransferAssetContract c -> out.add(ctx.transfer(-1, TransferType.TRC10, trc10Id(c.assetId(), ctx),
+                    required(c.ownerAddress(), "付款人", ctx), required(c.toAddress(), "收款人", ctx),
+                    amount(c.amount(), ctx)));
+            // 调用合约时可以顺带转 TRX 或 TRC10 给合约，比如往 DEX 里存 TRX
+            case TriggerSmartContract c -> callValueTransfers(ctx, c.ownerAddress(), c.contractAddress(),
+                    c.callValue(), c.callTokenValue(), c.tokenId(), out);
+            // 部署合约时也可以顺带转钱；新合约的地址在回执里
+            case CreateSmartContract c -> callValueTransfers(ctx, c.ownerAddress(), info.contractAddress(),
+                    c.callValue(), c.callTokenValue(), c.tokenId(), out);
+            case DelegateResourceContract c -> { }
+            case UnDelegateResourceContract c -> { }
+            case AccountCreateContract c -> { }
+            case FreezeBalanceV2Contract c -> { }
+            case UnfreezeBalanceV2Contract c -> { }
+            case OtherContract c -> { }
+        }
+    }
+
+    private static void callValueTransfers(Ctx ctx, String caller, String contract, long callValue,
+                                           long callTokenValue, long tokenId, List<Transfer> out) {
+        if (callValue < 0 || callTokenValue < 0) {
+            throw new IllegalStateException(ctx.where() + "：调用合约附带的金额是负数");
+        }
+        if (callValue > 0) {
+            out.add(ctx.transfer(-1, TransferType.TRX, Transfer.TRX,
+                    required(caller, "调用方", ctx), required(contract, "合约", ctx), BigInteger.valueOf(callValue)));
+        }
+        if (callTokenValue > 0) {
+            if (tokenId <= 0) {
+                throw new IllegalStateException(ctx.where() + "：附带了 " + callTokenValue + " 个 TRC10 代币，却没有代币 ID");
+            }
+            out.add(ctx.transfer(-1, TransferType.TRC10, String.valueOf(tokenId),
+                    required(caller, "调用方", ctx), required(contract, "合约", ctx),
+                    BigInteger.valueOf(callTokenValue)));
+        }
+    }
+
+    /** 主转账的金额不能是负数（创世块里有 Long.MIN_VALUE 这样的初始分配，不能当成转账）。 */
+    private static BigInteger amount(long value, Ctx ctx) {
+        if (value < 0) {
+            throw new IllegalStateException(ctx.where() + "：转账金额是负数: " + value);
+        }
+        return BigInteger.valueOf(value);
+    }
+
+    /**
+     * TRC10 代币 ID 必须是数字。ALLOW_SAME_TOKEN_NAME 提案生效之前（大约 2019 年），asset_name 里装的是代币<b>名字</b>，
+     * 不是 ID；那段历史要先按名字查出 ID 才能入库，这里宁可报错也不把名字当 ID 存。
+     */
+    private static String trc10Id(String assetId, Ctx ctx) {
+        if (assetId == null || assetId.isEmpty()) {
+            throw new IllegalStateException(ctx.where() + "：TRC10 转账缺少代币 ID");
+        }
+        if (!assetId.chars().allMatch(Character::isDigit)) {
+            throw new IllegalStateException(ctx.where() + "：TRC10 代币标识「" + assetId
+                    + "」不是数字 ID，是提案生效前的代币名，需要先按名字查 ID");
+        }
+        return assetId;
+    }
+
+    private static void trc20Transfers(Ctx ctx, List<Log> logs, List<Transfer> out, int[] problems) {
+        for (int i = 0; i < logs.size(); i++) {
+            Log log = logs.get(i);
+            List<String> topics = log.topics();
+            if (topics.isEmpty() || !TRANSFER_TOPIC.equalsIgnoreCase(strip0x(topics.get(0)))) {
+                continue;
+            }
+            String data = strip0x(log.data() == null ? "" : log.data());
+            try {
+                String from;
+                String to;
+                String value;
+                if (topics.size() == 3 && data.length() == 64) {
+                    // 标准写法：from、to 带 indexed，放在 topics 里；金额放在 data
+                    from = TronAddress.fromTopic(topics.get(1));
+                    to = TronAddress.fromTopic(topics.get(2));
+                    value = data;
+                } else if (topics.size() == 1 && data.length() == 192) {
+                    // 少数老代币三个参数都没加 indexed，全部挤在 data 里
+                    from = TronAddress.fromTopic(data.substring(0, 64));
+                    to = TronAddress.fromTopic(data.substring(64, 128));
+                    value = data.substring(128);
+                } else if (topics.size() == 4) {
+                    // TRC721（NFT）的 Transfer：第 3 个 indexed 参数是 tokenId，不是金额
+                    problems[0]++;
+                    continue;
+                } else {
+                    problems[1]++;
+                    continue;
+                }
+                if (log.address() == null) {
+                    problems[1]++;
+                    continue;
+                }
+                String token = TronAddress.hexToBase58(log.address());
+                out.add(ctx.transfer(i, TransferType.TRC20, token, from, to, new BigInteger(value, 16)));
+            } catch (IllegalArgumentException e) {
+                problems[1]++;
+            }
+        }
+    }
+
+    /**
+     * 内部转账。log_index = 这条内部交易在回执 internal_transactions 里的下标 × 10 + 金额序号（同一条内部交易可以同时转
+     * TRX 和 TRC10）。用原始下标而不是「过滤后的顺序号」，这样以后过滤规则变了，同一条内部交易的编号也不变。
+     */
+    private static void internalTransfers(Ctx ctx, List<InternalTransaction> internals, List<Transfer> out,
+                                          Map<String, Integer> nonTransfer) {
+        for (int i = 0; i < internals.size(); i++) {
+            InternalTransaction it = internals.get(i);
+            if (it.rejected()) {
+                continue;
+            }
+            List<CallValue> values = it.callValues();
+            boolean hasValue = values.stream().anyMatch(cv -> cv.amount() != 0);
+            String note = it.note();
+            if (note == null || !TRANSFER_NOTES.contains(note)) {
+                if (note != null && NON_TRANSFER_NOTE_PREFIXES.stream().anyMatch(note::startsWith)) {
+                    nonTransfer.merge(note, 1, Integer::sum);
+                    continue;
+                }
+                if (!hasValue) {
+                    continue; // 不认识的操作，但没有动钱
+                }
+                throw new IllegalStateException(ctx.where() + "：第 " + i + " 条内部交易的类型「" + note
+                        + "」不认识，又带着金额，不知道是不是转账。宁可整块失败也不猜");
+            }
+            if (values.size() > 10) {
+                throw new IllegalStateException(ctx.where() + "：第 " + i + " 条内部交易带了 " + values.size() + " 种币，超出编号范围");
+            }
+            for (int j = 0; j < values.size(); j++) {
+                CallValue cv = values.get(j);
+                if (cv.amount() < 0) {
+                    throw new IllegalStateException(ctx.where() + "：第 " + i + " 条内部交易金额是负数");
+                }
+                if (cv.amount() == 0) {
+                    continue;
+                }
+                String token = (cv.tokenId() == null || cv.tokenId().isEmpty()) ? Transfer.TRX : trc10Id(cv.tokenId(), ctx);
+                out.add(ctx.transfer(i * 10 + j, TransferType.INTERNAL, token,
+                        required(it.callerAddress(), "内部交易发起方", ctx),
+                        required(it.transferToAddress(), "内部交易接收方", ctx),
+                        BigInteger.valueOf(cv.amount())));
+            }
+        }
+    }
+
+    private static TxSummary summary(Ctx ctx, Transaction tx, TransactionInfo info, boolean success) {
+        Contract c = tx.contract();
+        String target = switch (c) {
+            case TransferContract t -> t.toAddress();
+            case TransferAssetContract t -> t.toAddress();
+            case TriggerSmartContract t -> t.contractAddress();
+            case CreateSmartContract t -> info.contractAddress();
+            case DelegateResourceContract t -> t.receiverAddress();
+            case UnDelegateResourceContract t -> t.receiverAddress();
+            case AccountCreateContract t -> t.accountAddress();
+            case FreezeBalanceV2Contract t -> null;
+            case UnfreezeBalanceV2Contract t -> null;
+            case OtherContract t -> null;
+        };
+        TransactionInfo.Resources r = info.resources();
+        return new TxSummary(ctx.blockNumber(), ctx.blockTimeMs(), ctx.txHash(), ctx.txIndex(), c.type(),
+                lenientBase58(c.ownerAddress()), lenientBase58(target), success, tx.contractRet(),
+                info.feeSun(), r.energyUsageTotal(), r.energyFeeSun(), r.netUsage(), r.netFeeSun());
+    }
+
+    /** 转账里的地址必须存在且合法，否则这条数据有问题，宁可让整块失败重试，也不写残缺数据。 */
+    private static String required(String hex, String what, Ctx ctx) {
+        if (hex == null) {
+            throw new IllegalStateException(ctx.where() + "：缺少" + what + "地址");
+        }
+        try {
+            return TronAddress.hexToBase58(hex);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalStateException(ctx.where() + "：" + what + "地址不合法: " + hex, e);
+        }
+    }
+
+    /** 摘要里的地址只用于展示和统计，不合法时记为 null，不影响整块。 */
+    private static String lenientBase58(String hex) {
+        if (hex == null) {
+            return null;
+        }
+        try {
+            return TronAddress.hexToBase58(hex);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    private static String strip0x(String s) {
+        return s.startsWith("0x") || s.startsWith("0X") ? s.substring(2) : s;
+    }
+}

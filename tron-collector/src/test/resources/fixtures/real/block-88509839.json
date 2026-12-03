@@ -1,0 +1,74 @@
+{
+  "blockID" : "0000000005468d8faa46a7959f5a40b501e645254a169373a25c367b2f56ee7d",
+  "block_header" : {
+    "raw_data" : {
+      "timestamp" : 1796203920000,
+      "txTrieRoot" : "7bb76cbf1aca8739095518b62eb35205788bbe1fcbe7c70acc8e8960c6ab6a01",
+      "parentHash" : "0000000005468d8e29fd63363805f56c24a8a28c8f1396402d0e3365f08d51fc",
+      "number" : 88509839,
+      "witness_address" : "414cdd560ded17f30e2c2d5422669cc86a14c8c3ba",
+      "version" : 39
+    },
+    "witness_signature" : "0752b0354e0ada35eee0b00e359682aa437df6d6e492ad3fb79ce1b6329375bb11cbcf4527e4b603321ba61e467f9ceecb0b1d58ed4d28703d6b7de32bab5d7b01"
+  },
+  "transactions" : [ {
+    "raw_data" : {
+      "ref_block_bytes" : "8d7c",
+      "ref_block_hash" : "eb4122ae646bd785",
+      "expiration" : 1796203977000,
+      "contract" : [ {
+        "parameter" : {
+          "value" : {
+            "owner_address" : "411caf9366c22d14043319d4163cc67dcf9d2b4c5d",
+            "contract_address" : "4145c8ca8725ea68fd32b3be159ecfa0fc3053e747",
+            "call_value" : 1,
+            "data" : "1c5a9d9c0000000000000000000000006ef7f91929b90b039dde3e80f4319cfdd1e28239"
+          },
+          "type_url" : "type.googleapis.com/protocol.TriggerSmartContract"
+        },
+        "type" : "TriggerSmartContract",
+        "Permission_id" : 2
+      } ],
+      "timestamp" : 1796203917551,
+      "fee_limit" : 40000000
+    },
+    "signature" : [ "55372340cb30b3f06352b8e11d38d7d57f7e6d5dc63ed2fa9c8f72fc5b7cda084d4735414eeea822a590eb4b048f2b8aae49eec5679f576f2ab68a61c7b09e3b01" ],
+    "ret" : [ {
+      "contractRet" : "SUCCESS"
+    } ],
+    "raw_data_hex" : "0a028d7c2208eb4122ae646bd78540a8b2e6b0a3345a9201081f128b010a31747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e54726967676572536d617274436f6e747261637412560a15411caf9366c22d14043319d4163cc67dcf9d2b4c5d12154145c8ca8725ea68fd32b3be159ecfa0fc3053e747180122241c5a9d9c0000000000000000000000006ef7f91929b90b039dde3e80f4319cfdd1e28239280270efe1e2b0a334900180b48913",
+    "txID" : "288c49f48a8c84664a4c5528513a32fe3a74e1172d998bfb51eee6988799c3be"
+  }, {
+    "raw_data" : {
+      "ref_block_bytes" : "8d8c",
+      "ref_block_hash" : "2e30d3f21eb82643",
+      "expiration" : 1796203971000,
+      "contract" : [ {
+        "parameter" : {
+          "value" : {
+            "owner_address" : "41790064f73646c7a8226fef084ec5c45b1f38e498",
+            "votes" : [ {
+              "vote_address" : "418b0359acac03bac62cbf89c4b787cb10b3c3f513",
+              "vote_count" : 80446
+            }, {
+              "vote_address" : "41022939a4a06cbc7b384096c1af8657ec435173af",
+              "vote_count" : 80446
+            }, {
+              "vote_address" : "4167e39013be3cdd3814bed152d7439fb5b6791409",
+              "vote_count" : 80446
+            } ]
+          },
+          "type_url" : "type.googleapis.com/protocol.VoteWitnessContract"
+        },
+        "type" : "VoteWitnessContract"
+      } ],
+      "timestamp" : 1796203911000
+    },
+    "signature" : [ "2f69a6b7c21965a68b42d485b9176848b5ba1383c7f533128bb01caa5f2108be4f7f6ca6c931883bc8b9bcc7347993c43c6b25058502261b62f83719cff5710201" ],
+    "ret" : [ {
+      "contractRet" : "SUCCESS"
+    } ],
+    "raw_data_hex" : "0a028d8c22082e30d3f21eb8264340b883e6b0a3345aa701080412a2010a30747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e566f74655769746e657373436f6e7472616374126e0a1541790064f73646c7a8226fef084ec5c45b1f38e498121b0a15418b0359acac03bac62cbf89c4b787cb10b3c3f51310bef404121b0a1541022939a4a06cbc7b384096c1af8657ec435173af10bef404121b0a154167e39013be3cdd3814bed152d7439fb5b679140910bef40470d8aee2b0a334",
+    "txID" : "68240b773022c191590dfdacd96becdf89833ad2113df3de444e3d8c43f12cb6"
+  } ]
+}

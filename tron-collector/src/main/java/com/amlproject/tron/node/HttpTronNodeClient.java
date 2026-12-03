@@ -155,9 +155,16 @@ public final class HttpTronNodeClient implements TronNodeClient {
     private final String dataPrefix;
     /** 确认数模式下，目前已知的最高「已最终」块号；-1 表示还没查过。 */
     private final AtomicLong knownFinalBlock = new AtomicLong(-1);
+    private final HistoryCoverage coverage;
 
     public HttpTronNodeClient(Settings settings) {
+        this(settings, HistoryCoverage.FULL);
+    }
+
+    /** @param coverage 这个数据源的历史从哪个块开始完整（配置 node.history.*） */
+    public HttpTronNodeClient(Settings settings, HistoryCoverage coverage) {
         this.settings = settings;
+        this.coverage = coverage;
         boolean bySolidity = settings.finality() == Finality.SOLIDITY;
         this.dataUrl = bySolidity ? settings.solidityNodeUrl() : settings.fullNodeUrl();
         this.dataPrefix = bySolidity ? "/walletsolidity" : "/wallet";
@@ -280,6 +287,34 @@ public final class HttpTronNodeClient implements TronNodeClient {
         return infos;
     }
 
+    /** 节点原样返回的块和回执 JSON，加上解析、核对后的结果。capture 命令用它抓测试样例。 */
+    public record RawBlock(JsonNode blockJson, JsonNode transactionInfosJson, BlockWithReceipts parsed) {
+    }
+
+    /**
+     * 取一个块和它的回执，同时保留原始 JSON。和 {@link #getBlockWithReceipts} 一样会核对回执和交易一一对应。
+     */
+    public RawBlock fetchRaw(long number) {
+        requireNonNegative(number);
+        if (!isFinal(number)) {
+            throw new IncompleteDataException(notFinalMessage(number));
+        }
+        JsonNode blockJson = post(dataUrl, dataPrefix + "/getblockbynum", "{\"num\":" + number + "}");
+        Block block = HttpJsonParser.parseBlock(blockJson)
+                .orElseThrow(() -> new IncompleteDataException("节点上还没有块 " + number));
+        if (block.number() != number) {
+            throw new NodeException("请求块 " + number + "，节点却返回了块 " + block.number());
+        }
+        JsonNode infosJson = post(dataUrl, dataPrefix + "/gettransactioninfobyblocknum", "{\"num\":" + number + "}");
+        return new RawBlock(blockJson, infosJson,
+                BlockWithReceipts.of(block, HttpJsonParser.parseTransactionInfos(infosJson), coverage));
+    }
+
+    @Override
+    public HistoryCoverage historyCoverage() {
+        return coverage;
+    }
+
     @Override
     public long requestCount() {
         return requestCount.get();
@@ -293,7 +328,8 @@ public final class HttpTronNodeClient implements TronNodeClient {
         return "HTTP " + redact(dataUrl)
                 + (dataUrl.equals(settings.fullNodeUrl()) ? "" : "（链头: " + redact(settings.fullNodeUrl()) + "）")
                 + "，" + finality
-                + "，" + keyStatus();
+                + "，" + keyStatus()
+                + (coverage.isFull() ? "" : "，历史：" + coverage.describe());
     }
 
     /** Key 的状态。有的服务商（TronGrid）把 Key 放在请求头，有的（ZAN、Chainstack）放在地址里。 */

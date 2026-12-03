@@ -1,0 +1,6 @@
+{
+  "provider": "ZAN",
+  "note": "receipts_from_block / internal_tx_from_block：这个数据源从哪个块开始有回执、有内部交易。2026-12-02 用 coverage 命令实测：块 2,447,320 还没有回执，2,447,391 有（2018-09-18）；块 61,639,030 还没有内部交易，61,639,105 有（2024-05-13）。",
+  "receipts_from_block": 2447391,
+  "internal_tx_from_block": 61639105
+}

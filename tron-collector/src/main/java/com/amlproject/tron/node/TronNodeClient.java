@@ -45,12 +45,17 @@ public interface TronNodeClient extends AutoCloseable {
     /**
      * 取一个块和它的全部回执，并核对两者是否一致（回执数 = 交易数，交易哈希一一对应）。
      * 采集入库只应使用这个方法：它把「节点上还没有这个块」「回执缺了几条」这类情况变成
-     * {@link IncompleteDataException}，而不是静默当成空块。
+     * {@link IncompleteDataException}，而不是静默当成空块；已知数据源没有这段历史时抛 {@link HistoryNotAvailableException}。
      */
     default BlockWithReceipts getBlockWithReceipts(long number) {
         Block block = getBlock(number).orElseThrow(() ->
                 new IncompleteDataException("节点上还没有块 " + number + "（可能还没固化，或服务商后端节点高度不一致）"));
-        return BlockWithReceipts.of(block, getTransactionInfos(number));
+        return BlockWithReceipts.of(block, getTransactionInfos(number), historyCoverage());
+    }
+
+    /** 这个数据源的历史从哪个块开始完整（来自配置 node.history.*，用 coverage 命令实测）。 */
+    default HistoryCoverage historyCoverage() {
+        return HistoryCoverage.FULL;
     }
 
     /** 到目前为止发出的 HTTP/gRPC 请求次数（含重试），用来估算服务商额度消耗。 */

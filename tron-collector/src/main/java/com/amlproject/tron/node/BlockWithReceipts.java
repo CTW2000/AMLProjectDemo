@@ -20,14 +20,43 @@ import java.util.Map;
  */
 public record BlockWithReceipts(Block block, List<TransactionInfo> receipts) {
 
+    /** 不经过 {@link #of} 直接构造时也要保证一一对应，否则手续费、日志会安静地挂到别的交易上。 */
     public BlockWithReceipts {
         receipts = List.copyOf(receipts);
+        List<Transaction> txs = block.transactions();
+        if (receipts.size() != txs.size()) {
+            throw new IllegalArgumentException("回执数 " + receipts.size() + " 和交易数 " + txs.size() + " 不一致");
+        }
+        for (int i = 0; i < txs.size(); i++) {
+            if (!txs.get(i).txId().equals(receipts.get(i).txId())) {
+                throw new IllegalArgumentException("第 " + i + " 条回执属于交易 " + receipts.get(i).txId()
+                        + "，不是 " + txs.get(i).txId() + "；请用 BlockWithReceipts.of() 配对");
+            }
+        }
     }
 
-    /** 核对并配对；对不上时抛 {@link IncompleteDataException}，调用方应稍后重试这个块。 */
+    /** 核对并配对；对不上时抛 {@link IncompleteDataException}，调用方应稍后重试这个块。认为数据源历史完整。 */
     public static BlockWithReceipts of(Block block, List<TransactionInfo> infos) {
+        return of(block, infos, HistoryCoverage.FULL);
+    }
+
+    /**
+     * 核对并配对。和 {@link #of(Block, List)} 的区别：已知数据源没有这段历史的回执时，
+     * 抛 {@link HistoryNotAvailableException}（重试没用），而不是 {@link IncompleteDataException}（稍后重试）。
+     */
+    public static BlockWithReceipts of(Block block, List<TransactionInfo> infos, HistoryCoverage coverage) {
         List<Transaction> txs = block.transactions();
         String where = "块 " + block.number();
+        if (infos.isEmpty() && !txs.isEmpty()) {
+            if (block.number() == 0) {
+                throw new HistoryNotAvailableException("创世块（0 号块）的 " + txs.size()
+                        + " 笔交易是初始分配，从来没有执行过，所以没有回执，需要单独处理");
+            }
+            if (!coverage.hasReceipts(block.number())) {
+                throw new HistoryNotAvailableException(where + " 有 " + txs.size() + " 笔交易，但这个数据源从块 "
+                        + String.format("%,d", coverage.receiptsFromBlock()) + " 起才有回执。重试没有用，这段历史要换数据源（如自建节点）");
+            }
+        }
         if (infos.size() != txs.size()) {
             throw new IncompleteDataException(where + " 有 " + txs.size() + " 笔交易，却只拿到 "
                     + infos.size() + " 条回执");

@@ -1,0 +1,301 @@
+{
+  "4f30108a5b4945bf7f84b81b26d6639fbfd952855ce507dfa26c96cb74ef11dd" : {
+    "contract_map" : {
+      "TGLCAWNZ3HZsw39NKvM26RsFWHDDMEVq14" : true,
+      "TCatFee7NWfcD7nD372Udn49H5ok8rYy6Q" : false,
+      "TCr7cjnyzauS7KcCAnNCGSBnhorRQ3ZVd6" : false
+    },
+    "contractRet" : "SUCCESS",
+    "data" : "",
+    "contractInfo" : {
+      "TGLCAWNZ3HZsw39NKvM26RsFWHDDMEVq14" : {
+        "isToken" : false,
+        "tag1" : "",
+        "tag1Url" : "",
+        "name" : "NileAddressActivator",
+        "risk" : false,
+        "publicTagDesc" : "",
+        "vip" : false,
+        "publicTag" : ""
+      }
+    },
+    "contractType" : 31,
+    "event_count" : 0,
+    "project" : "",
+    "toAddress" : "TGLCAWNZ3HZsw39NKvM26RsFWHDDMEVq14",
+    "confirmed" : true,
+    "netTransferList" : [ {
+      "address" : "TGLCAWNZ3HZsw39NKvM26RsFWHDDMEVq14",
+      "amountStr" : "1",
+      "contractAddress" : "",
+      "decimals" : 6,
+      "direction" : "out",
+      "iconUrl" : "https://static.tronscan.org/production/logo/trx.png",
+      "level" : "2",
+      "name" : "TRX",
+      "symbol" : "TRX",
+      "tokenId" : "_",
+      "tokenIdImg" : "",
+      "tokenType" : "trx",
+      "usdValue" : {
+        "current" : {
+          "amountInUsd" : "0.0000002905737080787772",
+          "priceInUsd" : "0.2905737080787772"
+        }
+      },
+      "vip" : true
+    }, {
+      "address" : "TCr7cjnyzauS7KcCAnNCGSBnhorRQ3ZVd6",
+      "amountStr" : "1",
+      "contractAddress" : "",
+      "decimals" : 6,
+      "direction" : "in",
+      "iconUrl" : "https://static.tronscan.org/production/logo/trx.png",
+      "level" : "2",
+      "name" : "TRX",
+      "symbol" : "TRX",
+      "tokenId" : "_",
+      "tokenIdImg" : "",
+      "tokenType" : "trx",
+      "usdValue" : {
+        "current" : {
+          "amountInUsd" : "0.0000002905737080787772",
+          "priceInUsd" : "0.2905737080787772"
+        }
+      },
+      "vip" : true
+    } ],
+    "dataHex" : "",
+    "transfersAllList" : [ {
+      "icon_url" : "https://static.tronscan.org/production/logo/trx.png",
+      "symbol" : "TRX",
+      "level" : "2",
+      "to_address" : "TCr7cjnyzauS7KcCAnNCGSBnhorRQ3ZVd6",
+      "type" : "call",
+      "contract_address" : "TGLCAWNZ3HZsw39NKvM26RsFWHDDMEVq14",
+      "usdValue" : {
+        "current" : {
+          "amountInUsd" : "0.0000002905737080787772",
+          "priceInUsd" : "0.2905737080787772"
+        }
+      },
+      "token_id" : "_",
+      "decimals" : 6,
+      "name" : "TRX",
+      "vip" : true,
+      "tokenType" : "trc10",
+      "amount_str" : "1",
+      "from_address" : "TGLCAWNZ3HZsw39NKvM26RsFWHDDMEVq14"
+    } ],
+    "block" : 88508284,
+    "riskTransaction" : false,
+    "timestamp" : 1796199255000,
+    "info" : { },
+    "normalAddressInfo" : {
+      "TGLCAWNZ3HZsw39NKvM26RsFWHDDMEVq14" : {
+        "risk" : false
+      },
+      "TCatFee7NWfcD7nD372Udn49H5ok8rYy6Q" : {
+        "risk" : false
+      },
+      "TCr7cjnyzauS7KcCAnNCGSBnhorRQ3ZVd6" : {
+        "risk" : false
+      }
+    },
+    "cost" : {
+      "net_fee_cost" : 1000,
+      "date_created" : 1796199255,
+      "fee" : 0,
+      "energy_fee_cost" : 100,
+      "net_usage" : 317,
+      "multi_sign_fee" : 0,
+      "net_fee" : 0,
+      "energy_penalty_total" : 0,
+      "energy_usage" : 32258,
+      "energy_fee" : 0,
+      "energy_usage_total" : 32258,
+      "memoFee" : 0,
+      "origin_energy_usage" : 0
+    },
+    "noteLevel" : 2,
+    "addressTag" : { },
+    "revert" : false,
+    "confirmations" : 30,
+    "fee_limit" : 40000000,
+    "contract_type" : "trc20",
+    "trigger_info" : {
+      "token_id" : "0",
+      "method" : "activate(address recipient)",
+      "parameter" : {
+        "recipient" : "TCr7cjnyzauS7KcCAnNCGSBnhorRQ3ZVd6"
+      },
+      "methodId" : "1c5a9d9c",
+      "token_value" : 0,
+      "contract_address" : "TGLCAWNZ3HZsw39NKvM26RsFWHDDMEVq14",
+      "call_value" : 1,
+      "usdValue" : {
+        "current" : {
+          "amountInUsd" : "0.0000002905737080787772",
+          "priceInUsd" : "0.2905737080787772"
+        }
+      }
+    },
+    "signature_addresses" : [ ],
+    "ownerAddress" : "TCatFee7NWfcD7nD372Udn49H5ok8rYy6Q",
+    "srConfirmList" : [ {
+      "address" : "TVFKwzE8qeETLaZEHMx2tjEsdnujAgAWaA",
+      "name" : "BlockchainOrg",
+      "block" : 88508284,
+      "url" : "http://blockchain.org",
+      "url_level" : 0
+    }, {
+      "address" : "TAAdjpNYfeJ2edcETNpad1QpQWJfyBdB9V",
+      "name" : "Ant Investment Group",
+      "block" : 88508285,
+      "url" : ""
+    }, {
+      "address" : "TMafrJCuNoYq3mg9dDThfg7c9VP6enZN6j",
+      "name" : "metaverse home",
+      "block" : 88508286,
+      "url" : ""
+    }, {
+      "address" : "TFXHSwdMruwXk18r8s5LpJuMiiPxUn2XMV",
+      "name" : "OrionMind",
+      "block" : 88508287,
+      "url" : ""
+    }, {
+      "address" : "TNajWcLPBuxKmCVT8DZh7Xs4X9Bkme9poG",
+      "name" : "NeuralNodes",
+      "block" : 88508288,
+      "url" : ""
+    }, {
+      "address" : "TTMNxTmRpBZnjtUnohX84j25NLkTqDga7j",
+      "name" : "TronSpark",
+      "block" : 88508289,
+      "url" : "https://tronspark.com",
+      "url_level" : 0
+    }, {
+      "address" : "TH7Fe1W8CcLeqN4LGfqX1R9EpsnrJBQJij",
+      "name" : "P2P.ORG",
+      "block" : 88508290,
+      "url" : "https://www.p2p.org",
+      "url_level" : 0
+    }, {
+      "address" : "TGyrSc9ZmTdbYziuk1SKEmdtCdETafewJ9",
+      "name" : "Luganodes",
+      "block" : 88508291,
+      "url" : "https://luganodes.com",
+      "url_level" : 0
+    }, {
+      "address" : "TTxrh32VJveqiYRwbLEX2wLTMFCfbpAUQj",
+      "name" : "OKX Earn",
+      "block" : 88508292,
+      "url" : "https://www.okx.com/earn/home",
+      "url_level" : 0
+    }, {
+      "address" : "TKSXDA8HfE9E1y39RczVQ1ZascUEtaSToF",
+      "name" : "CryptoChain",
+      "block" : 88508293,
+      "url" : "http://cryptochain.network",
+      "url_level" : 0
+    }, {
+      "address" : "TTcYhypP8m4phDhN6oRexz2174zAerjEWP",
+      "name" : "CryptoGuyInZA",
+      "block" : 88508294,
+      "url" : "https://www.cryptoguyinza.co.za/",
+      "url_level" : 0
+    }, {
+      "address" : "TLyqzVGLV1srkB7dToTAEqgDSfPtXRJZYH",
+      "name" : "Binance Staking",
+      "block" : 88508295,
+      "url" : "https://www.binance.com/en/staking",
+      "url_level" : 0
+    }, {
+      "address" : "TLG2B6w4K18HSnje7udYvqMMdJYQ9uYxjJ",
+      "name" : "Nansen_ai",
+      "block" : 88508296,
+      "url" : "https://nansen.ai",
+      "url_level" : 0
+    }, {
+      "address" : "TNeEwWHXLLUgEtfzTnYN8wtVenGxuMzZCE",
+      "name" : "OKCoinJapan",
+      "block" : 88508297,
+      "url" : "https://okcoin.jp/",
+      "url_level" : 0
+    }, {
+      "address" : "TBsyKdNsCKNXLgvneeUJ3rbXgWSgk6paTM",
+      "name" : "Kraken",
+      "block" : 88508298,
+      "url" : "https://www.kraken.com/institutions/staking",
+      "url_level" : 0
+    }, {
+      "address" : "TJvaAeFb8Lykt9RQcVyyTFN2iDvGMuyD4M",
+      "name" : "Poloniex",
+      "block" : 88508299,
+      "url" : "https://poloniex.com/",
+      "url_level" : 1
+    }, {
+      "address" : "TGydWLsWzUnYG6fPvrVeMSs1UJBTTFgXY3",
+      "name" : "Tron  Inc.",
+      "block" : 88508300,
+      "url" : "https://t.network",
+      "url_level" : 0
+    }, {
+      "address" : "TTW663tQYJTTCtHh6DWKAfexRhPMf2DxQ1",
+      "name" : "TRONALLIANCE",
+      "block" : 88508301,
+      "url" : "http://tronalliance.org",
+      "url_level" : 0
+    }, {
+      "address" : "TJBtdYunmQkeK5KninwgcjuK1RPDhyUWBZ",
+      "name" : "JD Investment",
+      "block" : 88508302,
+      "url" : ""
+    } ],
+    "hash" : "4f30108a5b4945bf7f84b81b26d6639fbfd952855ce507dfa26c96cb74ef11dd",
+    "contractData" : {
+      "data" : "1c5a9d9c0000000000000000000000001f90f8784dea250038d13036b54b62e9d40eeca0",
+      "owner_address" : "TCatFee7NWfcD7nD372Udn49H5ok8rYy6Q",
+      "contract_address" : "TGLCAWNZ3HZsw39NKvM26RsFWHDDMEVq14",
+      "call_value" : 1
+    },
+    "hashTag" : [ ],
+    "internal_transactions" : {
+      "1" : [ {
+        "transaction_id" : "4f30108a5b4945bf7f84b81b26d6639fbfd952855ce507dfa26c96cb74ef11dd",
+        "note" : "call",
+        "rejected" : false,
+        "value_info_list" : "[{\"token_id\":\"_\",\"call_value\":1,\"tokenInfo\":{\"tokenId\":\"_\",\"tokenAbbr\":\"trx\",\"tokenName\":\"trx\",\"tokenDecimal\":6,\"tokenCanShow\":1,\"tokenType\":\"trc10\",\"tokenLogo\":\"https://static.tronscan.org/production/logo/trx.png\",\"tokenLevel\":\"2\",\"vip\":true},\"usdValue\":{\"current\":{\"amountInUsd\":\"0.0000002905737080787772\",\"priceInUsd\":\"0.2905737080787772\"}}}]",
+        "date_created" : 1796199255000,
+        "contract" : "TGLCAWNZ3HZsw39NKvM26RsFWHDDMEVq14",
+        "token_list" : [ {
+          "token_id" : "_",
+          "call_value" : 1,
+          "tokenInfo" : {
+            "tokenLevel" : "2",
+            "tokenId" : "_",
+            "tokenName" : "trx",
+            "tokenDecimal" : 6,
+            "tokenAbbr" : "trx",
+            "tokenCanShow" : 1,
+            "tokenType" : "trc10",
+            "vip" : true,
+            "tokenLogo" : "https://static.tronscan.org/production/logo/trx.png"
+          },
+          "usdValue" : {
+            "current" : {
+              "amountInUsd" : "0.0000002905737080787772",
+              "priceInUsd" : "0.2905737080787772"
+            }
+          }
+        } ],
+        "confirmed" : true,
+        "transfer_to_address" : "TCr7cjnyzauS7KcCAnNCGSBnhorRQ3ZVd6",
+        "result" : "SUCCESS",
+        "caller_address" : "TGLCAWNZ3HZsw39NKvM26RsFWHDDMEVq14",
+        "block" : 88508284,
+        "hash" : "b134c50ba79db55fc31c8a58fc9e31cf88853bf57d9e6e1ec960105f82b64b24"
+      } ]
+    }
+  }
+}

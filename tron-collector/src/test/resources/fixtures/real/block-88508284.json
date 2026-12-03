@@ -1,0 +1,42 @@
+{
+  "blockID" : "000000000546877c096b0db767440ab41f44df96e5326f71cb8d0f9270dbb355",
+  "block_header" : {
+    "raw_data" : {
+      "timestamp" : 1796199255000,
+      "txTrieRoot" : "71bcdf537f9b43bb8db9574a343048a53ee9cd5608fda474250bb3ce2305e7ef",
+      "parentHash" : "000000000546877b8026224228ac683239511ee31469135e520b65490c348960",
+      "number" : 88508284,
+      "witness_address" : "41d376d829440505ea13c9d1c455317d51b62e4ab6",
+      "version" : 39
+    },
+    "witness_signature" : "58aeca59da0bedfde3ad7b99174dc69636efa344b576d5436dcab54cc70f56e833c6307197e0b1dd114450423e00ece603951b1df6fd9dceda6ec8c60a71598601"
+  },
+  "transactions" : [ {
+    "raw_data" : {
+      "ref_block_bytes" : "8768",
+      "ref_block_hash" : "041120a1a42f2e23",
+      "expiration" : 1796199309000,
+      "contract" : [ {
+        "parameter" : {
+          "value" : {
+            "owner_address" : "411caf9366c22d14043319d4163cc67dcf9d2b4c5d",
+            "contract_address" : "4145c8ca8725ea68fd32b3be159ecfa0fc3053e747",
+            "call_value" : 1,
+            "data" : "1c5a9d9c0000000000000000000000001f90f8784dea250038d13036b54b62e9d40eeca0"
+          },
+          "type_url" : "type.googleapis.com/protocol.TriggerSmartContract"
+        },
+        "type" : "TriggerSmartContract",
+        "Permission_id" : 2
+      } ],
+      "timestamp" : 1796199252117,
+      "fee_limit" : 40000000
+    },
+    "signature" : [ "4b32a12a6ec818d891d3ea95d13f007df21541087e57a5ace7d297d119ded8dd665d7cae8425c1a20b216be4c08e0c68c4202802e63e97468e89ec12c2031e6a01" ],
+    "ret" : [ {
+      "contractRet" : "SUCCESS"
+    } ],
+    "raw_data_hex" : "0a0287682208041120a1a42f2e2340c8bdc9aea3345a9201081f128b010a31747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e54726967676572536d617274436f6e747261637412560a15411caf9366c22d14043319d4163cc67dcf9d2b4c5d12154145c8ca8725ea68fd32b3be159ecfa0fc3053e747180122241c5a9d9c0000000000000000000000001f90f8784dea250038d13036b54b62e9d40eeca02802709581c6aea334900180b48913",
+    "txID" : "4f30108a5b4945bf7f84b81b26d6639fbfd952855ce507dfa26c96cb74ef11dd"
+  } ]
+}

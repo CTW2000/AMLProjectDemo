@@ -1,0 +1,13 @@
+[ {
+  "tx" : "c419026ee3614b6e6dc63ea222f3093155f1e15b7e73e7402cc67b57c7d5136a",
+  "index_in_block" : 3,
+  "labels" : [ "其他 TRC20 转账" ]
+}, {
+  "tx" : "2c7c66e791a0f02994af618561647b4d6cce4df5920c85a8d316dc657b16b3a9",
+  "index_in_block" : 8,
+  "labels" : [ "一笔交易多个 TRC20 转账（如 DEX 兑换）" ]
+}, {
+  "tx" : "77db3710628a150ed509b4667daca32396ac05d368759ba39b4ffc7a357adbd6",
+  "index_in_block" : 147,
+  "labels" : [ "一笔交易多个 TRC20 转账（如 DEX 兑换）" ]
+} ]

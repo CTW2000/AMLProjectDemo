@@ -14,11 +14,17 @@ node.http.api-key=
 # node.http.full-node-url=https://tron-mainnet.core.chainstack.com/<你的密钥>
 # node.http.solidity-node-url=https://tron-mainnet.core.chainstack.com/<你的密钥>
 
-# ---- 用 ZAN 时：Key 也在地址里，而且 ZAN 可能只提供 /wallet/* 接口 ----
+# ---- 用 ZAN 时：Key 也在地址里 ----
 # node.http.full-node-url=https://api.zan.top/node/v1/tron/mainnet/<你的Key>
 # node.http.solidity-node-url=https://api.zan.top/node/v1/tron/mainnet/<你的Key>
 # 体检第 1 项报 404 时再加上这一行：改用 /wallet/* 接口，只处理落后链头 20 个块以上的块
+# （2026-12-02 实测 ZAN 支持 /walletsolidity，一般用不到）
 # node.http.finality=confirmations
+# ZAN 的历史缺口（2026-12-02 用 coverage 命令实测）：回执从块 2,447,391 开始有，
+# 内部交易从块 61,639,105（2024-05-13）开始有。告诉程序之后，
+# 更早的块不会无限重试，parse 也会提醒「这个块的内部交易没有记录」。
+# node.history.receipts-from-block=2447391
+# node.history.internal-tx-from-block=61639105
 
 # ---- 以后切换到自建节点时 ----
 # node.http.full-node-url=http://10.0.0.10:8090
