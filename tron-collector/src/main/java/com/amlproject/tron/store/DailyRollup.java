@@ -14,7 +14,8 @@ import java.util.List;
  * 改成「从去重后的明细重算这一天，写入新结果后删掉这一天的旧结果」，重跑多少次结果都一样。
  * 代价：汇总只有完整的天，当天的数据要直接查明细；重算的那一小会儿，不加 FINAL 的查询会同时看到新旧两份。
  *
- * <p>什么时候要重算：从没算过，或者这一天有块在上次计算开始之后才提交（换数据源重灌过）。
+ * <p>什么时候要重算：从没算过；这一天有块在上次计算开始之后才提交（换数据源重灌过）；
+ * 或者这一天已提交的块数和上次计算覆盖的块数对不上（有块被撤销提交、还没重写）。见 {@link #staleDays}。
  * 计算时间取计算<b>开始</b>的时刻，用 ClickHouse 自己的时钟，和 blocks.ingested_at 是同一个钟。
  */
 public final class DailyRollup {
@@ -132,18 +133,29 @@ public final class DailyRollup {
     }
 
     /**
-     * 有块入库、但从没汇总过或汇总已过期的天，按日期排序。不检查是否写全（交给 {@link #coverage}）。
+     * 要重算的天，按日期排序。不检查是否写全（交给 {@link #coverage}）。三种情况：
+     * <ul>
+     *   <li>有块入库，但从没汇总过；</li>
+     *   <li>上次计算开始之后又有块提交（换数据源重灌过）；</li>
+     *   <li>上次计算之后有块被撤销提交、还没重写（--reingest 写到一半失败）：这一天已提交的块数，
+     *       和上次计算覆盖的块数（rollup_log 记的起止块号）对不上。整天都撤销了时 blocks 里已经没有这一天，
+     *       所以从 rollup_log 这边也要能列出来（FULL JOIN）。这种天通常还没写全，rollup 会跳过它并说出原因。</li>
+     * </ul>
+     * 块数用 groupBitmap（精确的去重计数）：合并前 blocks 里同一个块可能有两行，不能算成变动。
+     * 不用 uniqExact：它把全部块号放进哈希表，八千万块（TRON 全部历史）实测一次要 1.37 GB 内存，而这个查询同步时每小时跑一次；
+     * 块号是连续整数，位图只要约 42 MB。也不用 count() FINAL：未合并的分片多时实测要 450–640 MB。
      */
     public List<LocalDate> staleDays() {
         List<LocalDate> days = new ArrayList<>();
-        for (JsonNode r : ch.query("SELECT toString(b.day) AS day FROM"
-                + " (SELECT toDate(block_time) AS day, max(ingested_at) AS last_ingest FROM " + t("blocks")
-                + " GROUP BY day) AS b"
-                + " LEFT JOIN (SELECT day, max(computed_at) AS computed FROM " + t("rollup_log") + " GROUP BY day) AS r"
-                + " ON b.day = r.day"
-                + " WHERE r.computed IS NULL OR b.last_ingest >= r.computed"
-                + " ORDER BY b.day SETTINGS join_use_nulls = 1")) {
-            days.add(LocalDate.parse(r.get("day").asText()));
+        for (JsonNode r : ch.query("SELECT toString(if(b.day IS NULL, r.day, b.day)) AS d FROM"
+                + " (SELECT toDate(block_time) AS day, max(ingested_at) AS last_ingest,"
+                + " groupBitmap(block_number) AS committed FROM " + t("blocks") + " GROUP BY day) AS b"
+                + " FULL OUTER JOIN (SELECT day, max(computed_at) AS computed,"
+                + " argMax(last_block - first_block + 1, computed_at) AS covered FROM " + t("rollup_log")
+                + " GROUP BY day) AS r ON b.day = r.day"
+                + " WHERE r.computed IS NULL OR b.day IS NULL OR b.last_ingest >= r.computed OR b.committed != r.covered"
+                + " ORDER BY d SETTINGS join_use_nulls = 1")) {
+            days.add(LocalDate.parse(r.get("d").asText()));
         }
         return days;
     }

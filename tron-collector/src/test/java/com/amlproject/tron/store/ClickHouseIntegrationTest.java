@@ -441,6 +441,40 @@ class ClickHouseIntegrationTest {
         assertEquals(0, count("address_daily"));
     }
 
+    /**
+     * 算过的一天，之后有块被撤销提交、还没重写（--reingest 写到一半失败）：旧汇总还按撤销前的块算，
+     * 这一天必须重新算作过期，rollup 再因为「没写全」跳过它并说出原因，不能一声不吭。
+     * 整天的块都撤销了也一样。重写回来、重算之后不再过期；合并前 blocks 里同一个块有两行不算变动。
+     */
+    @Test
+    void uncommittingBlocksOfAComputedDayMakesItStaleAndTheReasonIsReported() {
+        ClickHouseWriter w = new ClickHouseWriter(ch, "s");
+        writeOneFullDay(w);
+        DailyRollup rollup = new DailyRollup(ch);
+        LocalDate day = LocalDate.of(2026, 12, 2);
+        rollup.rollup(day);
+        assertFalse(rollup.staleDays().contains(day));
+
+        ch.execute("INSERT INTO " + ch.database() + ".blocks SELECT * FROM " + ch.database() + ".blocks WHERE block_number = 1002");
+        assertEquals(2, count("blocks", "block_number = 1002"), "合并前同一个块两行");
+        assertFalse(rollup.staleDays().contains(day), "块还是那几个，不算变动");
+
+        w.uncommit(List.of(1003L));
+        assertTrue(rollup.staleDays().contains(day), "1003 撤销了提交，汇总里却还有它的转账");
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        new RollupCommand(rollup, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(null, 7);
+        String said = buf.toString(StandardCharsets.UTF_8);
+        assertTrue(said.contains("跳过 2026-12-02") && said.contains("只提交了 2 个"), said);
+
+        w.uncommit(List.of(1001L, 1002L));
+        assertEquals(0, count("blocks", "toDate(block_time) = '2026-12-02'"));
+        assertTrue(rollup.staleDays().contains(day), "整天的块都撤销了，这一天在 blocks 里已经没有行");
+
+        writeOneFullDay(w);
+        rollup.rollup(day);
+        assertFalse(rollup.staleDays().contains(day), "重写、重算之后不再过期");
+    }
+
     /** 重算失败时旧结果原样留着：以前是先删后写，INSERT 失败这一天就空了，而且不算过期，再也不会被重算。 */
     @Test
     void failedRecomputeKeepsThePreviousResult() {

@@ -27,7 +27,7 @@ public final class RollupCommand {
         }
         List<LocalDate> stale = rollup.staleDays();
         if (stale.isEmpty()) {
-            out.println("没有要重算的天：每一天的汇总都比它最后入库的块新。");
+            out.println("没有要重算的天：每一天都算过，而且算过之后它的块没有变动（没有新提交，也没有撤销提交）。");
             return true;
         }
         int done = 0;
