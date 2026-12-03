@@ -537,6 +537,8 @@ public final class HttpTronNodeClient implements TronNodeClient {
         if (settings.apiKey() != null && !settings.apiKey().isBlank()) {
             found.add(settings.apiKey());
         }
+        // 地址以「?」结尾时查询串是空串；空串替换会在每个字之间插 ***，报错就没法读了
+        found.removeIf(String::isEmpty);
         List<String> sorted = new ArrayList<>(found);
         sorted.sort(Comparator.comparingInt(String::length).reversed());
         return List.copyOf(sorted);

@@ -577,4 +577,16 @@ class HttpTronNodeClientTest {
             assertFalse(e.getMessage().contains(headerKey), e.getMessage());
         }
     }
+
+    @Test
+    void nodeUrlEndingWithAQuestionMarkDoesNotGarbleErrors() {
+        // 地址末尾多打了一个「?」：查询串是空的。空串不能算秘密，否则 replace("", "***") 会在每个字之间插 ***，
+        // 报错变得没法读（Key 本身已经先被换掉，不会泄露）
+        String url = baseUrl + KEY_PATH + "?";
+        try (var c = new HttpTronNodeClient(new HttpTronNodeClient.Settings(url, url, null, "TRON-PRO-API-KEY",
+                Duration.ofSeconds(2), Duration.ofSeconds(5), 1, 1000, Duration.ofMillis(200)))) {
+            NodeException e = assertThrows(NodeException.class, () -> c.getBlock(1));
+            assertTrue(e.getMessage().contains("HTTP 404 no such path"), "报错要能读：" + e.getMessage());
+        }
+    }
 }
