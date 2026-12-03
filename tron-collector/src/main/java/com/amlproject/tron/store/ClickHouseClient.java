@@ -35,9 +35,10 @@ import java.util.regex.Pattern;
  *   <li>{@code input_format_skip_unknown_fields=0}：行里有表没有的字段（字段名拼错）就报错，而不是悄悄丢掉。</li>
  *   <li>{@code input_format_null_as_default=0}：往不允许空的文本列写 null 就报错，而不是悄悄换成空串。
  *       管不了数字列：往数字列写 null，开不开它都会存成 0（26.8 实测）。我们的数字字段都是 Java 基本类型，不会是 null。</li>
- *   <li>{@code deduplicate_insert=disable}：不做 INSERT 去重。多副本表（Replicated）默认开着去重，
- *       清掉残留后原样重写会被当成「已经写过」悄悄丢掉，块提交了明细却是空的。26.8 里这个设置管着旧的
- *       insert_deduplicate，只设 insert_deduplicate=0 不管用（实测）。以后换版本时这个名字没了，所有写入会直接报错，不会悄悄失效。</li>
+ *   <li>不做 INSERT 去重。多副本表（Replicated）默认开着去重，清掉残留后原样重写会被当成「已经写过」悄悄丢掉，
+ *       块提交了明细却是空的。两个版本的写法不一样，而且都只认自己那个（实测）：26.x 要 {@code deduplicate_insert=disable}，
+ *       只设旧的 insert_deduplicate=0 不管用；25.8 没有 deduplicate_insert，带上它整条 INSERT 报错，要用
+ *       {@code insert_deduplicate=0}。所以第一次写入前查一次 system.settings，按服务器认识的那个来。</li>
  * </ul>
  *
  * <p>密码放在请求头 X-ClickHouse-Key，不进地址、不进任何异常信息和日志。
@@ -155,8 +156,21 @@ public final class ClickHouseClient implements AutoCloseable {
         params.put("query", "INSERT INTO " + settings.database() + "." + table + " FORMAT JSONEachRow");
         params.put("input_format_skip_unknown_fields", "0");
         params.put("input_format_null_as_default", "0");
-        params.put("deduplicate_insert", "disable");
+        params.putAll(noInsertDeduplication());
         send(body.toByteArray(), params);
+    }
+
+    /** 关掉 INSERT 去重的设置，第一次写入时按服务器版本定下来（见类注释）。多线程同时第一次写入时可能多查一次，结果一样。 */
+    private volatile Map<String, String> noInsertDeduplication;
+
+    Map<String, String> noInsertDeduplication() {
+        Map<String, String> m = noInsertDeduplication;
+        if (m == null) {
+            boolean newName = queryLong("SELECT count() FROM system.settings WHERE name = 'deduplicate_insert'") > 0;
+            m = newName ? Map.of("deduplicate_insert", "disable") : Map.of("insert_deduplicate", "0");
+            noInsertDeduplication = m;
+        }
+        return m;
     }
 
     static void requireIdentifier(String name) {

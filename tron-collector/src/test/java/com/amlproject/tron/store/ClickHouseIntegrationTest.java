@@ -250,8 +250,8 @@ class ClickHouseIntegrationTest {
     /**
      * 多副本表（Replicated，生产计划用 2 副本）默认给 INSERT 去重：同样的数据再写一遍会被当成「已经写过」悄悄丢掉。
      * 而清残留后原样重写正是「同样的数据再写一遍」，结果会是块已提交、明细却是空的。
-     * 单机表默认不去重，这里把每张表的去重窗口打开来模拟多副本，确认写入请求里的 deduplicate_insert=disable 在起作用。
-     * （26.8 里只设旧的 insert_deduplicate=0 不管用，实测见阶段 2 文档。）
+     * 单机表默认不去重，这里把每张表的去重窗口打开来模拟多副本，确认写入请求里关掉去重的设置在起作用。
+     * 25.8 和 26.8 的设置名不同、互不认（实测见阶段 2 文档），两个版本都要跑一遍这个测试。
      */
     @Test
     void rewriteAfterCleanupIsNotSwallowedByInsertDeduplication() {
