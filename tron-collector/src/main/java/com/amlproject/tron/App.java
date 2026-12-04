@@ -412,7 +412,8 @@ public final class App implements Runnable {
 
     @Command(name = "refresh", sortOptions = false,
             description = {"解析规则升级后，把按旧规则写的块撤销提交、删掉旧明细，回填会按新规则重写",
-                    "要先停 sync；先用 --dry-run 看看有多少"})
+                    "要先停 sync；先用 --dry-run 看看有多少",
+                    "库里的块全都过时、又没给 --from/--to 时，整表清空（TRUNCATE），不按段删"})
     static final class Refresh extends Base {
         @Option(names = "--below-version", paramLabel = "<n>",
                 description = "撤销解析版本低于它的块（默认当前程序的版本 ${DEFAULT-VALUE}）")

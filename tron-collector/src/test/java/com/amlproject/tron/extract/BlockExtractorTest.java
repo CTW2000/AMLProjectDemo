@@ -536,4 +536,94 @@ class BlockExtractorTest {
         assertTrue(r.approvals().isEmpty());
         assertTrue(r.contractEvents().isEmpty());
     }
+
+    // ===================== 解析版本 3：合约执行时代理、日志目录 =====================
+
+    /** 一条带接收方的内部交易，金额是 TRX；rejected 时是 java-tron 执行失败后标的。 */
+    static InternalTransaction stakeInternal(String note, String caller, String to, long trx, boolean rejected) {
+        return new InternalTransaction("i", caller, to, List.of(new CallValue(trx, null)), note, rejected);
+    }
+
+    /**
+     * 合约一次调用里代理、收回（Stake 2.0）和老式 freezeFor / unfreezeFor：出借方是合约（caller），借用方是 transferTo，
+     * 序号 = 在回执内部交易列表里的下标 + 1，前面的 call 和被回滚的也占号。
+     */
+    @Test
+    void delegationsDoneByAContractGoToTheDelegationTable() {
+        BlockExtraction r = callWithInternals(
+                internal("call", USDT_HEX, B_HEX, 1),
+                stakeInternal("delegateResourceOfEnergy", USDT_HEX, B_HEX, 500_000_000, false),
+                stakeInternal("delegateResourceOfEnergy", USDT_HEX, A_HEX, 7, true),
+                stakeInternal("unDelegateResourceOfBandwidth", USDT_HEX, A_HEX, 300_000_000, false),
+                stakeInternal("freezeForEnergy", USDT_HEX, B_HEX, 100_000_000, false),
+                stakeInternal("unfreezeForBandwidth", USDT_HEX, A_HEX, 42_000_000, false));
+        assertEquals(1, r.transfers().size(), "只有 call 是转账");
+        List<ResourceDelegation> d = r.delegations();
+        assertEquals(List.of(2, 4, 5, 6), d.stream().map(ResourceDelegation::seq).toList(), "被回滚的第 3 条跳过但占号");
+        assertEquals(List.of(true, false, true, false), d.stream().map(ResourceDelegation::delegate).toList());
+        assertEquals(List.of(2, 2, 1, 1), d.stream().map(ResourceDelegation::stakeVersion).toList());
+        assertEquals(List.of("ENERGY", "BANDWIDTH", "ENERGY", "BANDWIDTH"),
+                d.stream().map(ResourceDelegation::resource).toList());
+        assertEquals(List.of(500_000_000L, 300_000_000L, 100_000_000L, 42_000_000L),
+                d.stream().map(ResourceDelegation::balanceSun).toList());
+        assertTrue(d.stream().allMatch(x -> x.viaContract() && x.ownerAddress().equals(USDT) && !x.lock()));
+        assertEquals(List.of(B, A, B, A), d.stream().map(ResourceDelegation::receiverAddress).toList());
+        assertEquals(4, r.stats().nonTransferInternalTx().values().stream().mapToInt(Integer::intValue).sum(),
+                "统计照旧：4 条成功的代理类内部交易（回滚的那条不计）");
+    }
+
+    /** 合约给自己质押（freezeFor 的接收方是合约自己）不是代理；Stake 2.0 的质押 freezeBalanceV2For 本来就没有接收方。 */
+    @Test
+    void aContractFreezingForItselfIsNotADelegation() {
+        BlockExtraction r = callWithInternals(stakeInternal("freezeForEnergy", USDT_HEX, USDT_HEX, 9, false),
+                stakeInternal("unfreezeForEnergy", USDT_HEX, USDT_HEX, 9, false),
+                stakeInternal("freezeBalanceV2ForEnergy", USDT_HEX, USDT_HEX, 9, false));
+        assertTrue(r.delegations().isEmpty());
+    }
+
+    /** 成功的代理却是不认识的资源（TronPower 只能给自己质押，UnknownType 执行会失败）：不猜，整块失败。 */
+    @Test
+    void aSuccessfulContractDelegationOfAnUnknownResourceFailsTheBlock() {
+        IllegalStateException e = assertThrows(IllegalStateException.class,
+                () -> callWithInternals(stakeInternal("delegateResourceOfUnknownType", USDT_HEX, B_HEX, 9, false)));
+        assertTrue(e.getMessage().contains("delegateResourceOfUnknownType"), e.getMessage());
+        assertTrue(callWithInternals(stakeInternal("delegateResourceOfUnknownType", USDT_HEX, B_HEX, 9, true))
+                .delegations().isEmpty(), "回滚了的就跳过");
+    }
+
+    /** 整笔交易失败时节点把内部交易都标成回滚；就算没标，失败交易也不产生关系数据。 */
+    @Test
+    void aFailedCallProducesNoContractDelegation() {
+        BlockExtraction r = new Builder().tx("REVERT", callUsdt(), receipt(0, false, List.of(),
+                List.of(stakeInternal("delegateResourceOfEnergy", USDT_HEX, B_HEX, 5, false)))).extract();
+        assertTrue(r.delegations().isEmpty());
+    }
+
+    /** 日志目录：哪张表都没进的日志各一行（含匿名事件），进了表的一条都不重复记。 */
+    @Test
+    void logsNotStoredAnywhereElseGoToTheDirectory() {
+        String unknown = "ab".repeat(32);
+        BlockExtraction r = withLogs(
+                transferLog(FAKE_TOKEN_HEX, A_HEX, B_HEX, 1),                                     // 0 转账
+                approvalLog(FAKE_TOKEN_HEX, A_HEX, B_HEX, "0".repeat(64)),                        // 1 授权
+                new Log(FAKE_TOKEN_HEX.substring(2), List.of("0x" + unknown.toUpperCase(), topic(A_HEX)), "00"), // 2 目录
+                new Log(USDT_HEX.substring(2), List.of(unknown), ""),                             // 3 USDT 的其他事件
+                new Log(FAKE_TOKEN_HEX.substring(2), List.of(), "ff"),                            // 4 匿名事件 → 目录
+                new Log(FAKE_TOKEN_HEX.substring(2), List.of(ContractEvents.ALLOWLIST.keySet().iterator().next()), "")); // 5 白名单
+        assertEquals(List.of(2, 4), r.otherLogs().stream().map(OtherLog::logIndex).toList());
+        OtherLog l = r.otherLogs().get(0);
+        assertEquals(unknown, l.topic0(), "统一成小写、不带 0x");
+        assertEquals(TronAddress.hexToBase58(FAKE_TOKEN_HEX), l.contract());
+        assertEquals(0, l.txIndex());
+        assertEquals("", r.otherLogs().get(1).topic0(), "匿名事件没有签名");
+        assertEquals(1, r.unparsedLogs().size(), "USDT 的其他事件照旧进 unparsed_logs");
+    }
+
+    /** 失败的交易没有日志可记。 */
+    @Test
+    void aFailedTransactionHasNoDirectoryRows() {
+        BlockExtraction r = new Builder().tx("REVERT", callUsdt(), receipt(0, false,
+                List.of(new Log(FAKE_TOKEN_HEX.substring(2), List.of("cd".repeat(32)), "")), List.of())).extract();
+        assertTrue(r.otherLogs().isEmpty());
+    }
 }

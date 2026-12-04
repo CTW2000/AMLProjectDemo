@@ -1,6 +1,7 @@
 package com.amlproject.tron.store;
 
 import com.amlproject.tron.extract.BlockExtraction;
+import com.amlproject.tron.extract.BlockExtractor;
 import com.amlproject.tron.extract.Transfer;
 import com.amlproject.tron.extract.TransferType;
 import com.amlproject.tron.node.BlockWithReceipts;
@@ -102,16 +103,17 @@ class ClickHouseIntegrationTest {
     @Test
     void schemaCanBeAppliedAgain() {
         assertTrue(Schema.exists(ch));
-        assertEquals(6, ch.queryLong("SELECT count() FROM " + ch.database()
-                + ".flyway_schema_history WHERE success AND version IN ('1', '2', '3', '4', '5', '6')"));
+        assertEquals(8, ch.queryLong("SELECT count() FROM " + ch.database()
+                + ".flyway_schema_history WHERE success AND version IN ('1', '2', '3', '4', '5', '6', '7', '8')"));
         assertEquals(0, Schema.apply(ch));
-        assertEquals(14, ch.queryLong("SELECT count() FROM system.tables WHERE database = '" + ch.database()
-                + "' AND name != 'flyway_schema_history'"), "12 张表 + 2 个物化视图");
+        assertEquals(15, ch.queryLong("SELECT count() FROM system.tables WHERE database = '" + ch.database()
+                + "' AND name != 'flyway_schema_history'"), "13 张表 + 2 个物化视图");
     }
 
     /**
-     * 第 1 版建的库（服务器上就是）升级到新版本：已有数据不动，旧块的解析版本读出来是 1，旧交易的备注是 NULL；
-     * 第 6 版给 unparsed_logs 的 Enum 加值，只改表定义，不应该产生要重写数据的 mutation。
+     * 第 1 版建的库（服务器上就是）升级到新版本：已有数据不动，旧块的解析版本读出来是 1，旧交易的备注是 NULL，
+     * 旧的代理行是用户直接发的 Stake 2.0 交易（序号 0）；第 6 版给 unparsed_logs 的 Enum 加值、第 7 版改代理表的排序键，
+     * 都只改表定义，不应该产生要重写数据的 mutation。
      */
     @Test
     void upgradingAVersion1DatabaseKeepsOldRowsAndMarksThemVersion1() throws Exception {
@@ -130,8 +132,18 @@ class ClickHouseIntegrationTest {
         ch.insert("blocks", List.of(oldBlock));
         ObjectNode oldLog = rows.detail().get("unparsed_logs").get(0).deepCopy();
         ch.insert("unparsed_logs", List.of(oldLog));
+        ObjectNode oldDelegation = rows.detail().get("resource_delegations").get(0).deepCopy();
+        oldDelegation.remove("seq");
+        oldDelegation.remove("via_contract");
+        oldDelegation.remove("stake_version");
+        ch.insert("resource_delegations", List.of(oldDelegation));
 
-        assertEquals(5, Schema.apply(ch), "在第 1 版的库上执行第 2–6 版");
+        assertEquals(7, Schema.apply(ch), "在第 1 版的库上执行第 2–8 版");
+        JsonNode d = ch.query("SELECT seq, via_contract, stake_version FROM " + ch.database()
+                + ".resource_delegations").get(0);
+        assertEquals(0, d.get("seq").asInt());
+        assertEquals(false, d.get("via_contract").asBoolean());
+        assertEquals(2, d.get("stake_version").asInt(), "加列之前只有 Stake 2.0 的代理交易");
         assertEquals(1, ch.queryLong("SELECT extractor_version FROM " + ch.database() + ".blocks"));
         assertEquals(1, ch.queryLong("SELECT count() FROM " + ch.database() + ".transactions WHERE memo IS NULL"));
         assertEquals("transfer_4_topics", ch.query("SELECT toString(reason) AS r FROM " + ch.database()
@@ -182,6 +194,10 @@ class ClickHouseIntegrationTest {
             // 有默认值、但程序必须自己写的列：默认值是给加这一列之前写的旧行用的，新行落成默认值就错了
             if (e.getKey().equals("blocks")) {
                 columns.add("extractor_version");
+            }
+            if (e.getKey().equals("resource_delegations")) {
+                columns.add("via_contract");
+                columns.add("stake_version");
             }
             assertEquals(columns, fields, e.getKey());
         }
@@ -688,7 +704,7 @@ class ClickHouseIntegrationTest {
     void newTablesAndColumnsRoundTrip() {
         new ClickHouseWriter(ch, "s").write(List.of(StoreFixtures.everyTable(100, D)));
         String db = ch.database();
-        assertEquals(2, ch.queryLong("SELECT extractor_version FROM " + db + ".blocks"));
+        assertEquals(BlockExtractor.VERSION, ch.queryLong("SELECT extractor_version FROM " + db + ".blocks"));
         assertEquals("=:o:", ch.query("SELECT substring(unhex(memo), 1, 4) AS m FROM " + db
                 + ".transactions WHERE tx_index = 0").get(0).get("m").asText(), "备注存十六进制，unhex 还原字节");
         JsonNode a = ch.query("SELECT token, owner, spender, toString(amount_raw) AS amt FROM " + db + ".token_approvals").get(0);
@@ -753,7 +769,7 @@ class ClickHouseIntegrationTest {
             assertEquals(full.get(t), count(t), t + "：重写后不加 FINAL 也没有重复");
         }
         assertTrue(w.outdated(2, 0, 1_000).isEmpty());
-        assertEquals(5, count("blocks", "extractor_version = 2"));
+        assertEquals(5, count("blocks", "extractor_version = " + BlockExtractor.VERSION));
     }
 
     /** 同一个块合并前可能有两行（撤销后重写）：只要有一行是新版本，它就不算旧块，不能被撤销。 */
@@ -779,6 +795,7 @@ class ClickHouseIntegrationTest {
         new RefreshCommand(w, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(2, 0, null, true);
         String out = buf.toString(StandardCharsets.UTF_8);
         assertTrue(out.contains("2 个") && out.contains("100–101") && out.contains("没有删"), out);
+        assertTrue(out.contains("TRUNCATE"), "块全都过时：说清楚真跑时会整表清空 " + out);
         assertEquals(2, count("blocks"));
 
         buf.reset();
@@ -788,6 +805,102 @@ class ClickHouseIntegrationTest {
         buf.reset();
         new RefreshCommand(w, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(2, 0, null, false);
         assertTrue(buf.toString(StandardCharsets.UTF_8).contains("一个块都没有"), "再跑一次什么都不做");
+    }
+
+    /**
+     * 库里的块全都过时、没限定区间：整表清空。只清 blocks 和明细表，汇总表不动；每条 TRUNCATE 都关掉 50 GB 的删表上限
+     * （这里的表很小，碰不到上限，所以从查询日志里查这条设置真的带上了；上限本身的行为另外实测过）。清空后照常重写，没有重复。
+     */
+    @Test
+    void refreshTruncatesWhenEveryBlockIsOutdatedAndLeavesTheSummaryTablesAlone() {
+        List<BlockExtraction> all = List.of(StoreFixtures.everyTable(100, D), StoreFixtures.everyTable(101, D + 3_000),
+                StoreFixtures.everyTable(102, D + 40 * DAY_MS));
+        ClickHouseWriter w = new ClickHouseWriter(ch, "s");
+        w.write(all);
+        Map<String, Long> full = new java.util.LinkedHashMap<>();
+        for (String t : RowMapper.DETAIL_TABLES) {
+            full.put(t, count(t));
+        }
+        markVersion1(all);
+        ch.execute("INSERT INTO " + ch.database() + ".rollup_log (day, computed_at, first_block, last_block, rows_written)"
+                + " VALUES ('2026-12-02', now(), 100, 101, 7)");
+
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        new RefreshCommand(w, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(2, 0, null, false);
+        assertTrue(buf.toString(StandardCharsets.UTF_8).contains("已清空（TRUNCATE）"), buf.toString(StandardCharsets.UTF_8));
+        assertEquals(0, count("blocks"));
+        for (String t : RowMapper.DETAIL_TABLES) {
+            assertEquals(0, count(t), t);
+        }
+        assertEquals(1, count("rollup_log"), "汇总表不动");
+
+        ch.execute("SYSTEM FLUSH LOGS");
+        String truncates = " FROM system.query_log WHERE type = 'QueryFinish' AND query_kind = 'Drop'"
+                + " AND has(databases, '" + ch.database() + "')";
+        Set<String> truncated = new TreeSet<>();
+        for (JsonNode r : ch.query("SELECT DISTINCT arrayJoin(tables) AS t" + truncates)) {
+            truncated.add(r.get("t").asText().substring(ch.database().length() + 1));
+        }
+        Set<String> expected = new TreeSet<>(RowMapper.DETAIL_TABLES);
+        expected.add("blocks");
+        assertEquals(expected, truncated);
+        assertEquals(0, ch.queryLong("SELECT count()" + truncates + " AND Settings['max_table_size_to_drop'] != '0'"),
+                "每条 TRUNCATE 都要关掉删表上限，否则全量回填后的大表清不掉");
+
+        assertEquals(3, w.write(all).written());
+        for (String t : RowMapper.DETAIL_TABLES) {
+            assertEquals(full.get(t), count(t), t + "：重写后没有重复");
+        }
+    }
+
+    /** 给了区间，或者库里有新版本的块：只按段删旧块，绝不整表清空。 */
+    @Test
+    void refreshWithARangeOrAnyCurrentBlockDeletesOnlyTheOutdatedBlocks() {
+        List<BlockExtraction> old = List.of(StoreFixtures.everyTable(100, D), StoreFixtures.everyTable(101, D + 3_000));
+        ClickHouseWriter w = new ClickHouseWriter(ch, "s");
+        w.write(old);
+        markVersion1(old);
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        new RefreshCommand(w, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(2, 101, null, false);
+        assertTrue(buf.toString(StandardCharsets.UTF_8).contains("已撤销提交"), buf.toString(StandardCharsets.UTF_8));
+        assertEquals(Set.of(100L), w.committed(0, 1_000), "给了 --from：区间外的旧块 100 留着");
+
+        w.write(List.of(StoreFixtures.everyTable(102, D + 6_000)));
+        buf.reset();
+        new RefreshCommand(w, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(2, 0, null, false);
+        assertTrue(buf.toString(StandardCharsets.UTF_8).contains("已撤销提交"), buf.toString(StandardCharsets.UTF_8));
+        assertEquals(Set.of(102L), w.committed(0, 1_000), "有新版本的块 102：只删旧块，102 留着");
+        assertEquals(count("transactions", "block_number = 102"), count("transactions"));
+    }
+
+    /**
+     * 解析版本 3 写进库再读出来：同一笔交易里合约代理的两条（只差序号）在 OPTIMIZE FINAL 之后还是两条；
+     * 日志目录的行原样读回，匿名事件的 topic0 是空串。
+     */
+    @Test
+    void version3RowsRoundTripAndContractDelegationsAreNotMerged() {
+        BlockExtraction b = StoreFixtures.everyTable(100, D);
+        String tx = b.transactions().get(1).txHash();
+        List<com.amlproject.tron.extract.ResourceDelegation> delegations = List.of(
+                new com.amlproject.tron.extract.ResourceDelegation(100, D, tx, 1, true, StoreFixtures.A, StoreFixtures.B,
+                        "ENERGY", 5, false, 0, 2, true, 2),
+                new com.amlproject.tron.extract.ResourceDelegation(100, D, tx, 1, true, StoreFixtures.A, StoreFixtures.B,
+                        "ENERGY", 6, false, 0, 3, true, 1));
+        List<com.amlproject.tron.extract.OtherLog> logs = List.of(b.otherLogs().get(0),
+                new com.amlproject.tron.extract.OtherLog(100, D, 2, 9, StoreFixtures.C, ""));
+        new ClickHouseWriter(ch, "s").write(List.of(new BlockExtraction(b.blockNumber(), b.blockHash(), b.parentHash(),
+                b.blockTimeMs(), b.transactions(), b.transfers(), delegations, b.accountEvents(), b.blacklistEvents(),
+                b.unparsedLogs(), b.approvals(), b.contractEvents(), logs, true, b.stats())));
+        String db = ch.database();
+        ch.execute("OPTIMIZE TABLE " + db + ".resource_delegations FINAL");
+        assertEquals("2,3", ch.query("SELECT arrayStringConcat(arraySort(groupArray(toString(seq))), ',') AS s FROM "
+                + db + ".resource_delegations").get(0).get("s").asText(), "只差序号的两条不能被合并");
+        assertEquals(1, count("resource_delegations", "stake_version = 1 AND via_contract"));
+        JsonNode l = ch.query("SELECT contract, topic0, tx_index, log_index FROM " + db
+                + ".other_logs ORDER BY log_index").get(0);
+        assertEquals(StoreFixtures.C, l.get("contract").asText());
+        assertEquals(b.otherLogs().get(0).topic0(), l.get("topic0").asText());
+        assertEquals(1, count("other_logs", "topic0 = ''"), "匿名事件");
     }
 
     /** 迁移里新建的表只要有 block_number（按块写的明细），就必须登记进清残留和重刷的清单。 */

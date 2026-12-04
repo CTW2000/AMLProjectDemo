@@ -225,6 +225,40 @@ public final class ClickHouseWriter {
         return deleted;
     }
 
+    /** 库里有没有解析版本 ≥ version 的已提交块（哪怕只有一行）。 */
+    public boolean hasBlocksAtOrAbove(int version) {
+        return ch.queryLong("SELECT count() FROM " + table("blocks") + " WHERE extractor_version >= " + version) > 0;
+    }
+
+    /**
+     * 库里已提交的块全都过时时，{@link #uncommitOutdated} 的替代：TRUNCATE 清空 blocks 和全部明细表。
+     * 汇总表（address_daily、rollup_log）不动，日汇总按 ingested_at 发现这些天重写过，写全后会重算。
+     *
+     * <p>为什么不用 DELETE：轻量删除只写删除标记（2026-12-04 实测 800 万行的分片只新写 36 KB），但删掉的行
+     * 一直占着盘，要等后台合并重写整个分片才释放；而且每个分片都要落几次盘，服务器那块慢盘上耗时看分片数。
+     * TRUNCATE 直接扔掉分片，立刻释放（快照还硬链接着的除外）。
+     *
+     * <p>ClickHouse 默认不许 DROP / TRUNCATE 超过 50 GB 的表（max_table_size_to_drop），全量回填后 transactions
+     * 一定超过，所以每条都在语句里把它设成 0（不限）。实测 25.8、26.8 上语句级设置都能覆盖它。
+     *
+     * <p>顺序同 {@link #uncommitOutdated}：先清 blocks（撤提交），再清明细；中途失败只留下没提交的残留。
+     *
+     * @return 每张表清空前的行数（含 blocks）
+     */
+    public Map<String, Long> truncatePerBlockTables() {
+        List<String> tables = new ArrayList<>();
+        tables.add("blocks");
+        tables.addAll(RowMapper.DETAIL_TABLES);
+        Map<String, Long> rows = new LinkedHashMap<>();
+        for (String t : tables) {
+            rows.put(t, ch.queryLong("SELECT count() FROM " + table(t)));
+        }
+        for (String t : tables) {
+            ch.execute("TRUNCATE TABLE " + table(t) + " SETTINGS max_table_size_to_drop = 0");
+        }
+        return rows;
+    }
+
     /** 一次最多查多大的块号区间：结果整个放在内存里，100 万个块号约几十 MB。 */
     public static final long MAX_RANGE = 1_000_000;
 

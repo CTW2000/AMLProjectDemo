@@ -103,6 +103,16 @@ Flyway 在 ClickHouse 上也没有锁，所以要守几条规矩（第一条 Fly
   白名单在代码里（`ContractEvents.ALLOWLIST`），改它也算改解析规则。
 - `blocks.extractor_version`：写这个块时的解析版本。加这一列之前写的块是 1。
 
+解析版本 3（2026-12-04）新增：
+- `resource_delegations` 多了两种来源：老式质押（Stake 1.0 的 FreezeBalance / UnfreezeBalance 带接收方，
+  收回的数量取回执的 `unfreeze_amount`），和合约执行时代理（内部交易 delegateResourceOf*、unDelegateResourceOf*、
+  freezeFor*、unfreezeFor*，出借方是合约）。新列 `seq`（0 = 交易本身，k = 第 k 条内部交易，进排序键）、
+  `via_contract`、`stake_version`（1 = 老式，2 = Stake 2.0）。
+- `other_logs`（日志目录）：上面哪张表都没进的日志（含匿名事件）各一行，只记块号、交易序号、日志序号、合约、topic0，
+  不存参数和交易哈希。以后要用白名单外的事件时，按它查出交易、只补拉这些回执。
+
+`ExtractorVersionGuardTest` 对全部真实样本的解析输出算指纹：改了规则忘了升 `BlockExtractor.VERSION` 会变红。
+
 解析规则一改（输出会变的改动：新表、新列、新白名单、改解析），就把 `BlockExtractor.VERSION` 加 1，
 上线后用 `refresh` 把按旧规则写的块变回「没写过」，回填会把它们当缺口按新规则重写：
 
@@ -111,6 +121,10 @@ java -jar target/tron-collector.jar refresh --dry-run            # 只列出解�
 java -jar target/tron-collector.jar refresh                      # 撤销这些块的提交，删掉它们的旧明细
 java -jar target/tron-collector.jar refresh --from 80000000 --to 88000000   # 只处理这一段块号
 ```
+
+库里的块全都过时、又没给 `--from`/`--to` 时，`refresh` 直接 TRUNCATE 清空 blocks 和明细表（汇总表不动，
+日汇总会在这些天重写完后重算），不按段删：轻量删除只打删除标记，删掉的行要等后台合并才腾出盘，
+在慢盘上还要给每个分片落几次盘。ClickHouse 默认不许清空 50 GB 以上的表，`refresh` 在语句里关掉了这个上限。
 
 `refresh` 要先停 sync（它也拿写入锁），也要先停每日快照：快照赶上删到一半的时候，拍到的是半截数据。
 重写完之前这些块查不到；如果库里所有块都是旧版本，`refresh` 之后库是空的，sync 会从最新块开始跟，

@@ -42,6 +42,53 @@ class RowMapperTest {
         assertTrue(b.get("internal_tx_recorded").asBoolean());
     }
 
+    /** 解析版本 3：代理表的三列新字段，日志目录不存交易哈希，匿名事件的 topic0 是空串。 */
+    @Test
+    void version3ColumnsAreMapped() {
+        RowMapper.Rows rows = RowMapper.map(List.of(StoreFixtures.everyTable(100, TIME_MS)), "s");
+        ObjectNode d = rows.detail().get("resource_delegations").get(0);
+        assertEquals(0, d.get("seq").asInt());
+        assertEquals(false, d.get("via_contract").asBoolean());
+        assertEquals(2, d.get("stake_version").asInt(), "用户直接发的 Stake 2.0 代理交易");
+        ObjectNode l = rows.detail().get("other_logs").get(0);
+        java.util.Set<String> columns = new java.util.HashSet<>();
+        l.fieldNames().forEachRemaining(columns::add);
+        assertEquals(java.util.Set.of("block_number", "block_time", "tx_index", "log_index", "contract", "topic0"),
+                columns, "不存交易哈希");
+        assertEquals(8, l.get("log_index").asInt());
+
+        BlockExtraction b = StoreFixtures.everyTable(100, TIME_MS);
+        BlockExtraction anonymous = new BlockExtraction(b.blockNumber(), b.blockHash(), b.parentHash(), b.blockTimeMs(),
+                b.transactions(), b.transfers(), b.delegations(), b.accountEvents(), b.blacklistEvents(),
+                b.unparsedLogs(), b.approvals(), b.contractEvents(),
+                List.of(new com.amlproject.tron.extract.OtherLog(100, TIME_MS, 2, 9, "T", "")), true, b.stats());
+        assertEquals("", RowMapper.map(List.of(anonymous), "s").detail().get("other_logs").get(0).get("topic0").asText());
+        BlockExtraction bad = new BlockExtraction(b.blockNumber(), b.blockHash(), b.parentHash(), b.blockTimeMs(),
+                b.transactions(), b.transfers(), b.delegations(), b.accountEvents(), b.blacklistEvents(),
+                b.unparsedLogs(), b.approvals(), b.contractEvents(),
+                List.of(new com.amlproject.tron.extract.OtherLog(100, TIME_MS, 2, 9, "T", "0xABCD")), true, b.stats());
+        assertThrows(IllegalStateException.class, () -> RowMapper.map(List.of(bad), "s"), "topic0 要么空，要么 64 位小写哈希");
+    }
+
+    /** 一个合约一次调用代理给两个地址：序号不同就是两行，不能被排序键合并；序号相同才算重复。 */
+    @Test
+    void twoContractDelegationsInOneTransactionAreTwoRows() {
+        BlockExtraction b = StoreFixtures.everyTable(100, TIME_MS);
+        String tx = b.transactions().get(1).txHash();
+        var first = new com.amlproject.tron.extract.ResourceDelegation(100, TIME_MS, tx, 1, true, A, B, "ENERGY", 1, false,
+                0, 1, true, 2);
+        var second = new com.amlproject.tron.extract.ResourceDelegation(100, TIME_MS, tx, 1, true, A, B, "ENERGY", 2, false,
+                0, 2, true, 2);
+        BlockExtraction two = new BlockExtraction(b.blockNumber(), b.blockHash(), b.parentHash(), b.blockTimeMs(),
+                b.transactions(), b.transfers(), List.of(first, second), b.accountEvents(), b.blacklistEvents(),
+                b.unparsedLogs(), b.approvals(), b.contractEvents(), b.otherLogs(), true, b.stats());
+        assertEquals(2, RowMapper.map(List.of(two), "s").detail().get("resource_delegations").size());
+        BlockExtraction same = new BlockExtraction(b.blockNumber(), b.blockHash(), b.parentHash(), b.blockTimeMs(),
+                b.transactions(), b.transfers(), List.of(first, first), b.accountEvents(), b.blacklistEvents(),
+                b.unparsedLogs(), b.approvals(), b.contractEvents(), b.otherLogs(), true, b.stats());
+        assertThrows(IllegalStateException.class, () -> RowMapper.map(List.of(same), "s"));
+    }
+
     /** ReplacingMergeTree 在同一条 INSERT 里就会把排序键相同的行合成一行，写进去会悄悄少一行，所以先拦下来。 */
     @Test
     void duplicateSortKeyFailsTheBlockInsteadOfLosingARowSilently() {
@@ -58,23 +105,9 @@ class RowMapperTest {
     void everyTableChecksItsSortKey() {
         BlockExtraction b = StoreFixtures.everyTable(100, TIME_MS);
         Map<String, BlockExtraction> doubled = new java.util.LinkedHashMap<>();
-        doubled.put("transactions", with(b, twice(b.transactions()), b.transfers(), b.delegations(), b.accountEvents(),
-                b.blacklistEvents(), b.unparsedLogs(), b.approvals(), b.contractEvents()));
-        doubled.put("transfers", with(b, b.transactions(), twice(b.transfers()), b.delegations(), b.accountEvents(),
-                b.blacklistEvents(), b.unparsedLogs(), b.approvals(), b.contractEvents()));
-        doubled.put("resource_delegations", with(b, b.transactions(), b.transfers(), twice(b.delegations()),
-                b.accountEvents(), b.blacklistEvents(), b.unparsedLogs(), b.approvals(), b.contractEvents()));
-        doubled.put("account_events", with(b, b.transactions(), b.transfers(), b.delegations(), twice(b.accountEvents()),
-                b.blacklistEvents(), b.unparsedLogs(), b.approvals(), b.contractEvents()));
-        doubled.put("usdt_blacklist_events", with(b, b.transactions(), b.transfers(), b.delegations(), b.accountEvents(),
-                twice(b.blacklistEvents()), b.unparsedLogs(), b.approvals(), b.contractEvents()));
-        doubled.put("unparsed_logs", with(b, b.transactions(), b.transfers(), b.delegations(), b.accountEvents(),
-                b.blacklistEvents(), twice(b.unparsedLogs()), b.approvals(), b.contractEvents()));
-        doubled.put("token_approvals", with(b, b.transactions(), b.transfers(), b.delegations(), b.accountEvents(),
-                b.blacklistEvents(), b.unparsedLogs(), twice(b.approvals()), b.contractEvents()));
-        doubled.put("contract_events", with(b, b.transactions(), b.transfers(), b.delegations(), b.accountEvents(),
-                b.blacklistEvents(), b.unparsedLogs(), b.approvals(), twice(b.contractEvents())));
-        assertEquals(java.util.Set.copyOf(RowMapper.INSERT_ORDER), doubled.keySet(), "每张直接写的表都要有一个用例");
+        for (String t : RowMapper.INSERT_ORDER) {
+            doubled.put(t, doubling(b, t));
+        }
         for (Map.Entry<String, BlockExtraction> e : doubled.entrySet()) {
             IllegalStateException x = assertThrows(IllegalStateException.class,
                     () -> RowMapper.map(List.of(e.getValue()), "s"), e.getKey());
@@ -90,16 +123,19 @@ class RowMapperTest {
         return out;
     }
 
-    private static BlockExtraction with(BlockExtraction b, List<com.amlproject.tron.extract.TxSummary> txs,
-                                        List<Transfer> transfers,
-                                        List<com.amlproject.tron.extract.ResourceDelegation> delegations,
-                                        List<com.amlproject.tron.extract.AccountEvent> events,
-                                        List<com.amlproject.tron.extract.BlacklistEvent> blacklist,
-                                        List<com.amlproject.tron.extract.UnparsedLog> unparsed,
-                                        List<com.amlproject.tron.extract.TokenApproval> approvals,
-                                        List<com.amlproject.tron.extract.ContractEvent> contractEvents) {
-        return new BlockExtraction(b.blockNumber(), b.blockHash(), b.parentHash(), b.blockTimeMs(), txs, transfers,
-                delegations, events, blacklist, unparsed, approvals, contractEvents, b.internalTxRecorded(), b.stats());
+    /** 只把 table 那张表的行原样多放一份。新表忘了在这里加分支时什么都不会翻倍，上面的 assertThrows 会变红。 */
+    private static BlockExtraction doubling(BlockExtraction b, String table) {
+        return new BlockExtraction(b.blockNumber(), b.blockHash(), b.parentHash(), b.blockTimeMs(),
+                table.equals("transactions") ? twice(b.transactions()) : b.transactions(),
+                table.equals("transfers") ? twice(b.transfers()) : b.transfers(),
+                table.equals("resource_delegations") ? twice(b.delegations()) : b.delegations(),
+                table.equals("account_events") ? twice(b.accountEvents()) : b.accountEvents(),
+                table.equals("usdt_blacklist_events") ? twice(b.blacklistEvents()) : b.blacklistEvents(),
+                table.equals("unparsed_logs") ? twice(b.unparsedLogs()) : b.unparsedLogs(),
+                table.equals("token_approvals") ? twice(b.approvals()) : b.approvals(),
+                table.equals("contract_events") ? twice(b.contractEvents()) : b.contractEvents(),
+                table.equals("other_logs") ? twice(b.otherLogs()) : b.otherLogs(),
+                b.internalTxRecorded(), b.stats());
     }
 
     @Test
