@@ -1,0 +1,24 @@
+# AML 数据层的 sync：持续从本机 TRON 节点取已固化的块，写进本机 ClickHouse（aml 账号的用户级服务）。
+# 查看：systemctl --user status aml-sync；输出：journalctl --user -u aml-sync -f
+[Unit]
+Description=AML data layer sync (local TRON node -> ClickHouse, account aml)
+Documentation=https://github.com/CTW2000/AMLProjectDemo/tree/main/deploy/server
+After=aml-clickhouse.service
+Wants=aml-clickhouse.service
+# 1 小时内失败重启超过 5 次就不再自动重启，等人看（例如内部交易报警会一直失败，不该无限重启）
+StartLimitIntervalSec=3600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/tron-collector
+ExecStart=%h/jre-25/bin/java -Xms256m -Xmx4g -jar %h/tron-collector/tron-collector.jar sync
+Restart=on-failure
+RestartSec=120
+TimeoutStopSec=120
+Nice=10
+# 读写硬盘用空闲级，TRON 节点优先（sync 自己几乎不读写硬盘，主要是向节点和 ClickHouse 发请求）
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target
