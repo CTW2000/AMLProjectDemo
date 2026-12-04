@@ -656,17 +656,30 @@ class SyncLoopTest {
     }
 
     @Test
-    void anUnreadablePressureFileAtStartupIsAConfigError() {
+    void anUnreadablePressureFileAtStartupPausesOnlyBackfill() {
+        // 节点服务停着时它的 cgroup 目录不在。退出的话 systemd 重试几次就放弃，跟块也跟着停，所以只停回填
+        boolean[] nodeBack = {false};
         io = () -> {
-            throw new java.nio.file.NoSuchFileException("/fake/io.pressure");
+            if (!nodeBack[0]) {
+                throw new java.nio.file.NoSuchFileException("/fake/io.pressure");
+            }
+            return 5;
         };
+        chain.isBackfill = n -> n >= 0 && n < HEIGHT;
         SyncSettings s = tune(with(backfill(HEIGHT - 100), 0, -1, 0), Duration.ZERO, 25, 1);
 
         SyncLoop.Result r = run(s, Duration.ofMinutes(10));
 
-        assertEquals(1, r.exitCode(), output());
-        assertTrue(r.reason().contains("sync.backfill.io-pressure-file"), r.reason());
-        assertTrue(sink.committed.isEmpty(), "配置错了，一块都不写");
+        assertEquals(0, r.exitCode(), output());
+        assertEquals(0, chain.backfillRequests, "读不到就不回填");
+        assertTrue(sink.committed.last() >= chain.latest() - 1, "跟块照常");
+        assertTrue(output().contains("读不到硬盘压力") && output().contains("sync.backfill.io-pressure-file"), output());
+        String lastStatus = output().substring(output().lastIndexOf("回填："));
+        assertTrue(lastStatus.contains("读不到"), "状态行一直说原因: " + lastStatus);
+
+        nodeBack[0] = true;
+        run(s, Duration.ofMinutes(10));
+        assertEquals(List.of(), sink.gaps(HEIGHT - 100, HEIGHT), "读得到了就接着补: " + output());
     }
 
     @Test

@@ -298,14 +298,19 @@ public final class SyncLoop {
         }
         budget = new TokenBucket(s.backfillRequestsPerDay(), s.backfillBatchBlocks() + 1, ticker.nanoTime());
         if (s.backfillMaxIoPressure() > 0) {
+            say(String.format("回填看硬盘压力：%s 里 full avg10 超过 %.1f%% 暂停，回到 %.1f%% 以内再继续",
+                    s.ioPressureFile(), s.backfillMaxIoPressure(), s.backfillMaxIoPressure() / 2));
+            // 启动时读不到不退出，和运行中一样只停回填：节点服务停着时它的 cgroup 目录不在，退出的话 systemd 重试几次
+            // 就放弃，跟块也跟着停。路径写错（或者不是 Linux）会在下面这行和每分钟的状态行里一直说
             try {
                 ioPressure = io.fullAvg10();
+                say(String.format("  现在 %.1f%%", ioPressure));
             } catch (IOException e) {
-                throw new SyncStoppedException("配置错误：读不到硬盘压力（sync.backfill.io-pressure-file = " + s.ioPressureFile()
-                        + "）：" + e.getMessage() + "。只有 Linux 有 PSI；不看硬盘压力就把 sync.backfill.max-io-pressure 设成 0");
+                ioProblem = e.getMessage();
+                say("⚠ 读不到硬盘压力：" + e.getMessage() + "。回填先暂停，读到了再继续；跟新块照常。"
+                        + "路径写错就改 sync.backfill.io-pressure-file，不看硬盘压力就把 sync.backfill.max-io-pressure 设成 0"
+                        + "（只有 Linux 有这个数）");
             }
-            say(String.format("回填看硬盘压力：%s 里 full avg10 现在 %.1f%%，超过 %.1f%% 暂停，回到 %.1f%% 以内再继续",
-                    s.ioPressureFile(), ioPressure, s.backfillMaxIoPressure(), s.backfillMaxIoPressure() / 2));
         }
         if (s.backfillParallelRequests() > 1) {
             receiptPool = Executors.newFixedThreadPool(s.backfillParallelRequests(),
@@ -476,7 +481,7 @@ public final class SyncLoop {
 
     /**
      * 和节点追块一起跑时的刹车：硬盘压力（PSI full avg10）超过上限就不回填，回到一半以内才继续；读不到也不回填
-     * （没有刹车时不跑）。full 高 = 所有没闲着的任务同时卡在等硬盘，硬盘成了瓶颈，节点追块也在等。
+     * （没有刹车时不跑，启动时读不到也一样），跟块不受影响。full 高 = 所有没闲着的任务同时卡在等硬盘，硬盘成了瓶颈，节点追块也在等。
      * 压力随回填一开一停来回变，暂停开开停停是正常的：只在第一次暂停时打一行日志，之后的次数和时长记在状态行里。
      * 每次要发一批之前读一次（读 /proc 很便宜，内核每 2 秒更新一次）。
      */
