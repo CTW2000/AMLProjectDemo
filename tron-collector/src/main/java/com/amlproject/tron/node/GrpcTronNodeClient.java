@@ -42,8 +42,9 @@ import java.util.function.Supplier;
  * <ul>
  *   <li>固化端口没有「按区间取块」的接口（HTTP 有 getblockbylimitnext），{@link #getBlocks} 一块一块取，
  *       请求数比 HTTP 多。自建节点不按请求数收费，影响不大</li>
- *   <li>节点上没有的块，gRPC 不是返回空，而是报错（节点源码里对 null 调 onNext）。所以取块前先和已知的最新固化块比，
- *       比它新就当「还没到」，不去问节点，见 {@link #getBlock}</li>
+ *   <li>节点上没有的块，节点源码里是对 null 调 onNext：客户端收到什么取决于节点的 grpc-java 版本（本机 1.86 实测是空消息，
+ *       老版本可能是报错）。所以取块前先和已知的最新固化块比，比它新就当「还没到」，不去问节点，见 {@link #getBlock}；
+ *       万一问到了、收到空消息，也和 HTTP 的 {} 一样当作没有</li>
  *   <li>没有 API Key、只用明文连接（自建节点在本机或内网）</li>
  * </ul>
  *
@@ -164,7 +165,7 @@ public final class GrpcTronNodeClient implements TronNodeClient {
 
     /**
      * 取一个固化块。比已知的最新固化块新时先重新问一次；还是更新，就当「还没到」返回 empty（和 HTTP 版对没固化的块一样），
-     * 不去问节点：节点对没有的块不返回空，而是报错，分不清「还没到」和「出错了」。
+     * 不去问节点：节点对没有的块怎么回取决于它的 grpc-java 版本，可能是报错，那样分不清「还没到」和「出错了」。
      */
     @Override
     public Optional<Block> getBlock(long number) {
@@ -220,14 +221,19 @@ public final class GrpcTronNodeClient implements TronNodeClient {
     public record RawBlock(BlockExtention block, TransactionInfoList transactionInfos) {
     }
 
-    /** 取一个块和它的回执的原始 protobuf。块号不能比最新固化块新。 */
+    /** 取一个块和它的回执的原始 protobuf，不先和最新固化块比。 */
     public RawBlock fetchRaw(long number) {
         requireNonNegative(number);
-        BlockExtention b = call("WalletSolidity/GetBlockByNum2",
-                () -> stub().getBlockByNum2(NumberMessage.newBuilder().setNum(number).build()));
         TransactionInfoList infos = call("WalletSolidity/GetTransactionInfoByBlockNum",
                 () -> stub().getTransactionInfoByBlockNum(NumberMessage.newBuilder().setNum(number).build()));
-        return new RawBlock(b, infos);
+        return new RawBlock(rawBlock(number), infos);
+    }
+
+    /** 原样问节点要一个块，不先和最新固化块比（比对命令用它看节点对还没有的块怎么回）。 */
+    public BlockExtention rawBlock(long number) {
+        requireNonNegative(number);
+        return call("WalletSolidity/GetBlockByNum2",
+                () -> stub().getBlockByNum2(NumberMessage.newBuilder().setNum(number).build()));
     }
 
     @Override
@@ -343,7 +349,9 @@ public final class GrpcTronNodeClient implements TronNodeClient {
         if (status.getCause() != null) {
             text += " ← " + HttpTronNodeClient.describe(status.getCause());
         }
-        if (status.getCode() == Status.Code.RESOURCE_EXHAUSTED && d != null && d.contains("larger than max")) {
+        // 消息超限时 grpc-java 的说法（1.86 实测）：「gRPC message exceeds maximum size 4194304: 5242945」；老版本是「larger than max」
+        if (status.getCode() == Status.Code.RESOURCE_EXHAUSTED && d != null
+                && (d.contains("exceeds maximum size") || d.contains("larger than max"))) {
             text += "（提示：节点返回的消息超过了 node.grpc.max-inbound-message-mb，调大它）";
         }
         String oneLine = text.replaceAll("\\s+", " ").trim();

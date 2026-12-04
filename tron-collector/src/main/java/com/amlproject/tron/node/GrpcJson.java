@@ -70,9 +70,15 @@ public final class GrpcJson {
     /** 合约类型 → 参数的消息类型。消息名和类型名相同（对照节点源码逐个核对过，测试里也查）。 */
     private static final Map<String, Message> CONTRACT_PROTOTYPES = contractPrototypes();
 
-    /** getnowblock、getblockbynum 的 HTTP 返回。 */
+    /**
+     * getnowblock、getblockbynum 的 HTTP 返回。节点上没有这个块时 HTTP 回 {}；gRPC 这时节点代码对 null 调 onNext，
+     * 本机实测（grpc-java 1.86 服务端）客户端收到的是一个空消息。空消息也转成 {}，解析出来是「没有这个块」，和 HTTP 一样。
+     */
     public static ObjectNode block(BlockExtention b) {
         ObjectNode o = F.objectNode();
+        if (b.equals(BlockExtention.getDefaultInstance())) {
+            return o;
+        }
         o.put("blockID", hex(b.getBlockid()));
         o.set("block_header", message(b.getBlockHeader()));
         if (b.getTransactionsCount() > 0) {

@@ -96,14 +96,25 @@ public final class CompareSourcesCommand {
     public boolean run(List<Long> blocks) throws IOException, InterruptedException {
         out.println("HTTP: " + http.describe());
         out.println("gRPC: " + grpc.describe());
-        long head = latestCommonBlock();
-        out.printf("两边共同的最新固化块: %,d；这次比 %d 个块%n", head, blocks.size());
+        long httpHead = http.latestSolidifiedBlockNumber();
+        long grpcHead = grpc.latestSolidifiedBlockNumber();
+        long fullHead = grpc.latestBlockNumber();
+        out.printf("最新固化块：HTTP %,d，gRPC %,d；gRPC 全节点的最新块 %,d（比固化块新 %d 块）%n",
+                httpHead, grpcHead, fullHead, fullHead - grpcHead);
+        if (Math.abs(httpHead - grpcHead) > 5) {
+            // 固化块每 3 秒涨一个，两次查询之间差一两个正常；差得多说明 gRPC 那个端口给的不是固化数据
+            out.println("✗ 两边的最新固化块差得太多：node.grpc.solidity-target 可能不是节点的固化端口（java-tron 默认 50061）");
+            return false;
+        }
+        long head = Math.min(httpHead, grpcHead);
+        out.printf("这次比 %d 个块（都不能比 %,d 新）%n", blocks.size(), head);
         for (long n : blocks) {
             if (n > head) {
                 out.printf("✗ 块 %,d 比最新固化块还新，去掉它再比%n", n);
                 return false;
             }
         }
+        probeMissingBlock(grpcHead + 1_000_000);
         if (saveDir != null) {
             Files.createDirectories(saveDir);
         }
@@ -152,6 +163,20 @@ public final class CompareSourcesCommand {
             out.println("原始数据存在: " + saveDir);
         }
         return different == 0;
+    }
+
+    /**
+     * 节点对还没有的块怎么回：源码里是对 null 调 onNext，客户端收到什么取决于节点的 grpc-java 版本。
+     * 客户端不靠它（先和最新固化块比），这里只是把真实行为记下来。
+     */
+    private void probeMissingBlock(long n) {
+        try {
+            int size = grpc.rawBlock(n).getSerializedSize();
+            out.println("节点对还没有的块（" + n + "）：回了" + (size == 0
+                    ? "空消息，客户端当作「没有这个块」，和 HTTP 的 {} 一样" : "一个块（不应该）：" + size + " 字节"));
+        } catch (RuntimeException e) {
+            out.println("节点对还没有的块（" + n + "）：报错 " + oneLine(e) + "。客户端取块前先和最新固化块比，不受影响");
+        }
     }
 
     private Side httpSide(long n) {

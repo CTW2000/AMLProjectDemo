@@ -97,6 +97,13 @@
             <artifactId>protobuf-java</artifactId>
             <version>${protobuf.version}</version>
         </dependency>
+        <!-- grpc-protobuf 带进来的 Google 公共消息（错误详情等）。它声明的 2.64.1 是对着 protobuf 3.25 生成的，
+             这里换成最新版（对着 4.x 生成），和上面的运行时同一代 -->
+        <dependency>
+            <groupId>com.google.api.grpc</groupId>
+            <artifactId>proto-google-common-protos</artifactId>
+            <version>2.82.0</version>
+        </dependency>
 
         <!-- 日志：代码里用 SLF4J 接口，Logback 负责实际输出 -->
         <dependency>
@@ -117,13 +124,7 @@
             <version>${junit.version}</version>
             <scope>test</scope>
         </dependency>
-        <!-- 测试里在本进程内起一个假的 gRPC 节点，检查超时、重试、报错怎么处理 -->
-        <dependency>
-            <groupId>io.grpc</groupId>
-            <artifactId>grpc-inprocess</artifactId>
-            <version>${grpc.version}</version>
-            <scope>test</scope>
-        </dependency>
+
     </dependencies>
 
     <build>
