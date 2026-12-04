@@ -47,14 +47,17 @@ public final class RefreshCommand {
             return;
         }
         out.printf("解析版本低于 %d 的块：%,d 个，%d 段：%s%n", version, o.blocks(), o.ranges().size(), describe(o.ranges()));
+        // 没限定区间、库里又一个新版本的块都没有：要删的就是全部，整表清空比按段删快得多（见 truncatePerBlockTables）
+        boolean whole = from == 0 && to == null && !writer.hasBlocksAtOrAbove(version);
         if (dryRun) {
-            out.println("（--dry-run：只列出来，没有删）");
+            out.println(whole ? "（--dry-run：没有删。库里的块全都过时，真跑时用 TRUNCATE 清空 blocks 和明细表，汇总表不动）"
+                    : "（--dry-run：只列出来，没有删）");
             return;
         }
-        Map<String, Long> deleted = writer.uncommitOutdated(o);
+        Map<String, Long> deleted = whole ? writer.truncatePerBlockTables() : writer.uncommitOutdated(o);
         StringBuilder sb = new StringBuilder();
         deleted.forEach((t, n) -> sb.append(String.format("%n  %-22s %,d 行", t, n)));
-        out.println("✓ 已撤销提交、删掉旧明细：" + sb);
+        out.println((whole ? "✓ 库里的块全都过时，已清空（TRUNCATE）：" : "✓ 已撤销提交、删掉旧明细：") + sb);
         out.println("下一步：启动 sync，回填会从新往旧把这些块当缺口按新规则重写（这期间它们查不到，涉及的天的汇总写完后会重算）");
     }
 

@@ -112,6 +112,10 @@ java -jar target/tron-collector.jar refresh                      # 撤销这些�
 java -jar target/tron-collector.jar refresh --from 80000000 --to 88000000   # 只处理这一段块号
 ```
 
+库里的块全都过时、又没给 `--from`/`--to` 时，`refresh` 直接 TRUNCATE 清空 blocks 和明细表（汇总表不动，
+日汇总会在这些天重写完后重算），不按段删：轻量删除只打删除标记，删掉的行要等后台合并才腾出盘，
+在慢盘上还要给每个分片落几次盘。ClickHouse 默认不许清空 50 GB 以上的表，`refresh` 在语句里关掉了这个上限。
+
 `refresh` 要先停 sync（它也拿写入锁），也要先停每日快照：快照赶上删到一半的时候，拍到的是半截数据。
 重写完之前这些块查不到；如果库里所有块都是旧版本，`refresh` 之后库是空的，sync 会从最新块开始跟，
 旧块靠回填（`--backfill-from`）补回来。

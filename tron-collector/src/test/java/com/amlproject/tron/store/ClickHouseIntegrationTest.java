@@ -779,6 +779,7 @@ class ClickHouseIntegrationTest {
         new RefreshCommand(w, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(2, 0, null, true);
         String out = buf.toString(StandardCharsets.UTF_8);
         assertTrue(out.contains("2 个") && out.contains("100–101") && out.contains("没有删"), out);
+        assertTrue(out.contains("TRUNCATE"), "块全都过时：说清楚真跑时会整表清空 " + out);
         assertEquals(2, count("blocks"));
 
         buf.reset();
@@ -788,6 +789,72 @@ class ClickHouseIntegrationTest {
         buf.reset();
         new RefreshCommand(w, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(2, 0, null, false);
         assertTrue(buf.toString(StandardCharsets.UTF_8).contains("一个块都没有"), "再跑一次什么都不做");
+    }
+
+    /**
+     * 库里的块全都过时、没限定区间：整表清空。只清 blocks 和明细表，汇总表不动；每条 TRUNCATE 都关掉 50 GB 的删表上限
+     * （这里的表很小，碰不到上限，所以从查询日志里查这条设置真的带上了；上限本身的行为另外实测过）。清空后照常重写，没有重复。
+     */
+    @Test
+    void refreshTruncatesWhenEveryBlockIsOutdatedAndLeavesTheSummaryTablesAlone() {
+        List<BlockExtraction> all = List.of(StoreFixtures.everyTable(100, D), StoreFixtures.everyTable(101, D + 3_000),
+                StoreFixtures.everyTable(102, D + 40 * DAY_MS));
+        ClickHouseWriter w = new ClickHouseWriter(ch, "s");
+        w.write(all);
+        Map<String, Long> full = new java.util.LinkedHashMap<>();
+        for (String t : RowMapper.DETAIL_TABLES) {
+            full.put(t, count(t));
+        }
+        markVersion1(all);
+        ch.execute("INSERT INTO " + ch.database() + ".rollup_log (day, computed_at, first_block, last_block, rows_written)"
+                + " VALUES ('2026-12-02', now(), 100, 101, 7)");
+
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        new RefreshCommand(w, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(2, 0, null, false);
+        assertTrue(buf.toString(StandardCharsets.UTF_8).contains("已清空（TRUNCATE）"), buf.toString(StandardCharsets.UTF_8));
+        assertEquals(0, count("blocks"));
+        for (String t : RowMapper.DETAIL_TABLES) {
+            assertEquals(0, count(t), t);
+        }
+        assertEquals(1, count("rollup_log"), "汇总表不动");
+
+        ch.execute("SYSTEM FLUSH LOGS");
+        String truncates = " FROM system.query_log WHERE type = 'QueryFinish' AND query_kind = 'Drop'"
+                + " AND has(databases, '" + ch.database() + "')";
+        Set<String> truncated = new TreeSet<>();
+        for (JsonNode r : ch.query("SELECT DISTINCT arrayJoin(tables) AS t" + truncates)) {
+            truncated.add(r.get("t").asText().substring(ch.database().length() + 1));
+        }
+        Set<String> expected = new TreeSet<>(RowMapper.DETAIL_TABLES);
+        expected.add("blocks");
+        assertEquals(expected, truncated);
+        assertEquals(0, ch.queryLong("SELECT count()" + truncates + " AND Settings['max_table_size_to_drop'] != '0'"),
+                "每条 TRUNCATE 都要关掉删表上限，否则全量回填后的大表清不掉");
+
+        assertEquals(3, w.write(all).written());
+        for (String t : RowMapper.DETAIL_TABLES) {
+            assertEquals(full.get(t), count(t), t + "：重写后没有重复");
+        }
+    }
+
+    /** 给了区间，或者库里有新版本的块：只按段删旧块，绝不整表清空。 */
+    @Test
+    void refreshWithARangeOrAnyCurrentBlockDeletesOnlyTheOutdatedBlocks() {
+        List<BlockExtraction> old = List.of(StoreFixtures.everyTable(100, D), StoreFixtures.everyTable(101, D + 3_000));
+        ClickHouseWriter w = new ClickHouseWriter(ch, "s");
+        w.write(old);
+        markVersion1(old);
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        new RefreshCommand(w, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(2, 101, null, false);
+        assertTrue(buf.toString(StandardCharsets.UTF_8).contains("已撤销提交"), buf.toString(StandardCharsets.UTF_8));
+        assertEquals(Set.of(100L), w.committed(0, 1_000), "给了 --from：区间外的旧块 100 留着");
+
+        w.write(List.of(StoreFixtures.everyTable(102, D + 6_000)));
+        buf.reset();
+        new RefreshCommand(w, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(2, 0, null, false);
+        assertTrue(buf.toString(StandardCharsets.UTF_8).contains("已撤销提交"), buf.toString(StandardCharsets.UTF_8));
+        assertEquals(Set.of(102L), w.committed(0, 1_000), "有新版本的块 102：只删旧块，102 留着");
+        assertEquals(count("transactions", "block_number = 102"), count("transactions"));
     }
 
     /** 迁移里新建的表只要有 block_number（按块写的明细），就必须登记进清残留和重刷的清单。 */
