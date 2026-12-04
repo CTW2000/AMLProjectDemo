@@ -96,7 +96,26 @@ public final class HttpJsonParser {
                 text(tx, "txID"),
                 index,
                 text(ret, "contractRet"),
-                parseContract(type == null ? "UNKNOWN" : type, contract.path("parameter").path("value")));
+                parseContract(type == null ? "UNKNOWN" : type, contract.path("parameter").path("value")),
+                memo(text(tx.path("raw_data"), "data")));
+    }
+
+    /**
+     * 交易备注 raw_data.data：HTTP 接口（visible=false）把字节字段写成十六进制。统一成小写、去掉 0x；空串当作没有。
+     * 不是十六进制就报错：那说明节点换了编码方式（例如 visible=true 时有的字段会变成文本），按十六进制存会存错。
+     */
+    static String memo(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String hex = raw.startsWith("0x") || raw.startsWith("0X") ? raw.substring(2) : raw;
+        if (hex.isEmpty()) {
+            return null;
+        }
+        if ((hex.length() & 1) != 0 || !hex.chars().allMatch(c -> Character.digit(c, 16) >= 0)) {
+            throw new NodeException("交易备注 raw_data.data 不是十六进制（长度 " + hex.length() + "）");
+        }
+        return hex.toLowerCase(java.util.Locale.ROOT);
     }
 
     /**

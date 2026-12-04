@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class HttpJsonParserTest {
@@ -194,5 +195,33 @@ class HttpJsonParserTest {
         var a = assertInstanceOf(AccountCreateContract.class, HttpJsonParser.parseContract("AccountCreateContract",
                 MAPPER.readTree("{\"owner_address\": \"41aa\", \"account_address\": \"41bb\"}")));
         assertEquals("41bb", a.accountAddress());
+    }
+
+    // ===================== 交易备注 raw_data.data =====================
+
+    static com.amlproject.tron.node.model.Transaction txWithData(String data) throws IOException {
+        String raw = data == null ? "{\"contract\":[{\"type\":\"TransferContract\",\"parameter\":{\"value\":{}}}]}"
+                : "{\"data\":\"" + data + "\",\"contract\":[{\"type\":\"TransferContract\",\"parameter\":{\"value\":{}}}]}";
+        return HttpJsonParser.parseTransaction(MAPPER.readTree("{\"txID\":\"ab\",\"raw_data\":" + raw + "}"), 0);
+    }
+
+    @Test
+    void memoIsTheHexOfRawDataData() throws IOException {
+        assertEquals("3d3a6f3a", txWithData("3d3a6f3a").memo());
+        assertEquals("ff00", txWithData("FF00").memo(), "统一成小写");
+        assertEquals("ff00", txWithData("0xff00").memo(), "去掉 0x");
+    }
+
+    @Test
+    void noMemoOrAnEmptyMemoIsNull() throws IOException {
+        assertNull(txWithData(null).memo());
+        assertNull(txWithData("").memo());
+    }
+
+    /** 不是十六进制说明节点换了编码（比如变成了文本），按十六进制存会存错：报错，让这个块重试并被人看到。 */
+    @Test
+    void aMemoThatIsNotHexIsRejected() {
+        assertThrows(NodeException.class, () -> txWithData("hello"));
+        assertThrows(NodeException.class, () -> txWithData("abc"), "奇数位");
     }
 }

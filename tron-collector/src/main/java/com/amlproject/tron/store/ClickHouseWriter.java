@@ -131,6 +131,100 @@ public final class ClickHouseWriter {
         ch.delete("DELETE FROM " + table("blocks") + " WHERE block_number IN (" + list(blockNumbers) + ")");
     }
 
+    /**
+     * 按旧解析规则写的块：块数、连续段、出块时间范围。
+     *
+     * @param version 「旧」= 解析版本低于它
+     * @param blocks  块数
+     * @param ranges  连续段 [首块, 末块]（都含），升序
+     * @param minSec  最早的出块时间（秒）
+     * @param maxSec  最晚的出块时间（秒）
+     */
+    public record Outdated(int version, long blocks, List<long[]> ranges, long minSec, long maxSec) {
+        public boolean isEmpty() {
+            return blocks == 0;
+        }
+    }
+
+    /**
+     * [from, toExclusive) 里解析版本低于 version 的已提交块。同一个块合并前可能有两行（撤销后重写），
+     * 只要有一行版本够新就不算旧：按块号分组取最大版本。
+     */
+    public Outdated outdated(int version, long from, long toExclusive) {
+        String where = "block_number >= " + from + " AND block_number < " + toExclusive;
+        String old = "SELECT block_number, min(block_time) AS t FROM " + table("blocks") + " WHERE " + where
+                + " GROUP BY block_number HAVING max(extractor_version) < " + version;
+        // 连续段：块号减去它在有序结果里的名次，同一段里这个差相同（经典的 gaps-and-islands 写法）
+        List<long[]> ranges = new ArrayList<>();
+        long blocks = 0;
+        long minSec = Long.MAX_VALUE;
+        long maxSec = Long.MIN_VALUE;
+        for (JsonNode r : ch.query("SELECT min(block_number) AS lo, max(block_number) AS hi, count() AS n,"
+                + " toUnixTimestamp(min(t)) AS t0, toUnixTimestamp(max(t)) AS t1 FROM ("
+                + "SELECT block_number, t, block_number - row_number() OVER (ORDER BY block_number) AS grp FROM ("
+                + old + ")) GROUP BY grp ORDER BY lo")) {
+            ranges.add(new long[]{r.get("lo").asLong(), r.get("hi").asLong()});
+            blocks += r.get("n").asLong();
+            minSec = Math.min(minSec, r.get("t0").asLong());
+            maxSec = Math.max(maxSec, r.get("t1").asLong());
+        }
+        return ranges.isEmpty() ? new Outdated(version, 0, List.of(), 0, 0)
+                : new Outdated(version, blocks, ranges, minSec, maxSec);
+    }
+
+    /** 一条 DELETE 里最多放多少个连续段，免得语句太长。 */
+    static final int RANGES_PER_DELETE = 500;
+
+    /**
+     * 解析规则升级后，把按旧规则写的块变回「没写过」：先撤销它们的提交（删 blocks 里的行），再一次性删掉它们在
+     * 全部明细表里的行。之后回填扫到这些块会当成缺口、按新规则重写。
+     *
+     * <p>为什么不只撤销提交、让写入时逐批清残留：那样每批 100 块要发 9 条 DELETE，几十万块就是几万次删除
+     * （每次都是 ClickHouse 的一个 mutation），重写会慢很多；这里每张表按连续段删一次。
+     *
+     * <p>顺序和 {@link #uncommit} 一样先撤提交再删明细：中途失败只会留下「没提交的残留」，写入时会被清掉，
+     * 不会出现「已提交但明细被删了」的块。先删明细再撤提交就会出现。
+     *
+     * @return 每张表删掉的行数（含 blocks）
+     */
+    public Map<String, Long> uncommitOutdated(Outdated o) {
+        Map<String, Long> deleted = new LinkedHashMap<>();
+        if (o.isEmpty()) {
+            return deleted;
+        }
+        String time = "block_time BETWEEN toDateTime(" + o.minSec() + ", 'UTC') AND toDateTime(" + o.maxSec() + ", 'UTC')";
+        List<String> chunks = new ArrayList<>();
+        for (int i = 0; i < o.ranges().size(); i += RANGES_PER_DELETE) {
+            chunks.add(o.ranges().subList(i, Math.min(o.ranges().size(), i + RANGES_PER_DELETE)).stream()
+                    .map(r -> "block_number BETWEEN " + r[0] + " AND " + r[1])
+                    .collect(Collectors.joining(" OR ", "(", ")")));
+        }
+        List<String> tables = new ArrayList<>();
+        tables.add("blocks");
+        tables.addAll(RowMapper.DETAIL_TABLES);
+        for (String t : tables) {
+            long n = 0;
+            for (String c : chunks) {
+                n += ch.query("SELECT count() AS c FROM " + table(t) + " WHERE " + time + " AND " + c)
+                        .get(0).get("c").asLong();
+            }
+            deleted.put(t, n);
+        }
+        // 1. 撤销提交。段内都是旧版本的块（新版本的块会把段切开），按版本再筛一次只是多一道保险
+        for (String c : chunks) {
+            ch.delete("DELETE FROM " + table("blocks") + " WHERE extractor_version < " + o.version() + " AND " + c);
+        }
+        // 2. 删明细：这些块已经不算提交了，它们的明细就是残留
+        for (String t : RowMapper.DETAIL_TABLES) {
+            if (deleted.get(t) > 0) {
+                for (String c : chunks) {
+                    ch.delete("DELETE FROM " + table(t) + " WHERE " + time + " AND " + c);
+                }
+            }
+        }
+        return deleted;
+    }
+
     /** 一次最多查多大的块号区间：结果整个放在内存里，100 万个块号约几十 MB。 */
     public static final long MAX_RANGE = 1_000_000;
 

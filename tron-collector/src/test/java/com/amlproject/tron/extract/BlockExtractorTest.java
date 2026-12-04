@@ -399,4 +399,141 @@ class BlockExtractorTest {
         assertEquals(14, ts.stream().map(Transfer::logIndex).distinct().count(), "编号不能重复，否则写库去重时会吞掉转账");
         assertEquals(13, ts.get(ts.size() - 1).logIndex(), "自毁之后那条内部交易接着编号");
     }
+
+    // ===================== 解析版本 2：授权、白名单事件、备注 =====================
+
+    static Log approvalLog(String tokenHex41, String ownerHex41, String spenderHex41, String valueHex64) {
+        return new Log(tokenHex41.substring(2),
+                List.of(BlockExtractor.APPROVAL_TOPIC, topic(ownerHex41), topic(spenderHex41)), valueHex64);
+    }
+
+    static BlockExtraction withLogs(Log... logs) {
+        return new Builder().tx("SUCCESS", callUsdt(), receipt(0, false, List.of(logs), List.of())).extract();
+    }
+
+    @Test
+    void approvalOfAnyTokenGoesToTheApprovalTable() {
+        String unlimited = "f".repeat(64);
+        BlockExtraction r = withLogs(approvalLog(FAKE_TOKEN_HEX, A_HEX, B_HEX, unlimited));
+        assertEquals(1, r.approvals().size());
+        TokenApproval a = r.approvals().get(0);
+        assertEquals(TronAddress.hexToBase58(FAKE_TOKEN_HEX), a.token(), "代币 = 发出事件的合约，假币也存");
+        assertEquals(A, a.owner());
+        assertEquals(B, a.spender());
+        assertEquals(BigInteger.TWO.pow(256).subtract(BigInteger.ONE), a.amountRaw(), "无限授权");
+        assertEquals(0, a.logIndex());
+        assertEquals("tx0", a.txHash());
+        assertTrue(r.unparsedLogs().isEmpty());
+        assertTrue(r.transfers().isEmpty(), "授权不是转账");
+    }
+
+    @Test
+    void aZeroApprovalIsARevocationAndIsKept() {
+        BlockExtraction r = withLogs(approvalLog(USDT_HEX, A_HEX, B_HEX, "0".repeat(64)));
+        assertEquals(BigInteger.ZERO, r.approvals().get(0).amountRaw());
+    }
+
+    /** 以前 USDT 的 Approval 被特意丢掉（不进 usdt_other），现在进授权表，也不能同时进 unparsed_logs。 */
+    @Test
+    void usdtApprovalGoesToTheApprovalTableNotToUnparsedLogs() {
+        BlockExtraction r = withLogs(approvalLog(USDT_HEX, A_HEX, B_HEX, String.format("%064x", 5_000_000)));
+        assertEquals(USDT, r.approvals().get(0).token());
+        assertTrue(r.unparsedLogs().isEmpty());
+    }
+
+    @Test
+    void oldStyleApprovalWithEverythingInDataIsParsed() {
+        String data = topic(A_HEX) + topic(B_HEX) + String.format("%064x", 42);
+        BlockExtraction r = withLogs(new Log(FAKE_TOKEN_HEX.substring(2), List.of(BlockExtractor.APPROVAL_TOPIC), data));
+        TokenApproval a = r.approvals().get(0);
+        assertEquals(A, a.owner());
+        assertEquals(B, a.spender());
+        assertEquals(BigInteger.valueOf(42), a.amountRaw());
+    }
+
+    /** NFT 的 Approval 签名和 TRC20 一样，第 3 个参数是 NFT 编号：不能当成额度存，原样留下。 */
+    @Test
+    void nftApprovalWithFourTopicsIsKeptRawNotParsed() {
+        Log nft = new Log(FAKE_TOKEN_HEX.substring(2),
+                List.of(BlockExtractor.APPROVAL_TOPIC, topic(A_HEX), topic(B_HEX), String.format("%064x", 7)), "");
+        BlockExtraction r = withLogs(nft);
+        assertTrue(r.approvals().isEmpty());
+        assertEquals(UnparsedLog.Reason.APPROVAL_4_TOPICS, r.unparsedLogs().get(0).reason());
+    }
+
+    @Test
+    void malformedApprovalsAreKeptRawNotGuessed() {
+        BlockExtraction r = withLogs(
+                new Log(FAKE_TOKEN_HEX.substring(2), List.of(BlockExtractor.APPROVAL_TOPIC, topic(A_HEX), topic(B_HEX)),
+                        "00"),                                                            // 额度长度不对
+                new Log(FAKE_TOKEN_HEX.substring(2), List.of(BlockExtractor.APPROVAL_TOPIC, "zz", topic(B_HEX)),
+                        String.format("%064x", 1)),                                       // 地址不是十六进制
+                new Log(null, List.of(BlockExtractor.APPROVAL_TOPIC, topic(A_HEX), topic(B_HEX)),
+                        String.format("%064x", 1)));                                      // 没有合约地址
+        assertTrue(r.approvals().isEmpty());
+        assertEquals(3, r.unparsedLogs().size());
+        for (UnparsedLog u : r.unparsedLogs()) {
+            assertEquals(UnparsedLog.Reason.APPROVAL_MALFORMED, u.reason());
+        }
+    }
+
+    @Test
+    void allowlistedEventIsStoredRawWithItsNameAndNormalizedTopic0() {
+        String oftSent = "85496b760a4b7f8d66384b9df21b381f5d1b1e79f229a47aaf4c232edc2fe59a";
+        List<String> topics = List.of("0x" + oftSent.toUpperCase(), "ab".repeat(32), topic(A_HEX));
+        BlockExtraction r = withLogs(transferLog(USDT_HEX, A_HEX, B_HEX, 1),
+                new Log(FAKE_TOKEN_HEX.substring(2), topics, "0123"));
+        assertEquals(1, r.contractEvents().size());
+        ContractEvent e = r.contractEvents().get(0);
+        assertEquals("OFTSent", e.event());
+        assertEquals(oftSent, e.topic0(), "topic0 统一成小写、不带 0x，按它建排序键和查询");
+        assertEquals(topics, e.topics(), "topics 原样保存");
+        assertEquals("0123", e.data());
+        assertEquals(TronAddress.hexToBase58(FAKE_TOKEN_HEX), e.contract(), "不限合约，带着合约让读的一方过滤");
+        assertEquals(1, e.logIndex());
+        assertEquals(1, r.transfers().size(), "同一笔里的 Transfer 照常解析");
+    }
+
+    @Test
+    void eventsOutsideTheAllowlistAreNotStored() {
+        String swap = "d78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822";
+        BlockExtraction r = withLogs(new Log(FAKE_TOKEN_HEX.substring(2), List.of(swap), "00"));
+        assertTrue(r.contractEvents().isEmpty());
+        assertTrue(r.unparsedLogs().isEmpty());
+    }
+
+    /** USDC 的 Blacklisted 没有 data：节点返回里干脆没有 data 键，要当成空串，不能报错或存 null。 */
+    @Test
+    void allowlistedEventWithoutDataIsStoredWithEmptyData() {
+        String blacklisted = "ffa4e6181777692565cf28528fc88fd1516ea86b56da075235fa575af6a4b855";
+        BlockExtraction r = withLogs(new Log(FAKE_TOKEN_HEX.substring(2), List.of(blacklisted, topic(A_HEX)), null));
+        assertEquals("Blacklisted", r.contractEvents().get(0).event());
+        assertEquals("", r.contractEvents().get(0).data());
+    }
+
+    /** 失败的交易不产生事件，但备注是交易本体的一部分，照样记。 */
+    @Test
+    void memoIsKeptForSuccessfulAndFailedTransactions() {
+        Builder b = new Builder();
+        b.txs.add(new Transaction("tx0", 0, "SUCCESS", new TransferContract(A_HEX, B_HEX, 1), "3d3a6f"));
+        b.infos.add(receipt(0, false, List.of(), List.of()));
+        b.txs.add(new Transaction("tx1", 1, "REVERT", callUsdt(), "ff00"));
+        b.infos.add(receipt(1, true, List.of(), List.of()));
+        b.txs.add(new Transaction("tx2", 2, "SUCCESS", new TransferContract(A_HEX, B_HEX, 1)));
+        b.infos.add(receipt(2, false, List.of(), List.of()));
+        BlockExtraction r = b.extract();
+        assertEquals("3d3a6f", r.transactions().get(0).memo());
+        assertEquals("ff00", r.transactions().get(1).memo());
+        assertNull(r.transactions().get(2).memo());
+    }
+
+    @Test
+    void failedTransactionsProduceNoApprovalsOrEvents() {
+        String oftSent = "85496b760a4b7f8d66384b9df21b381f5d1b1e79f229a47aaf4c232edc2fe59a";
+        BlockExtraction r = new Builder().tx("REVERT", callUsdt(), receipt(0, true,
+                List.of(approvalLog(USDT_HEX, A_HEX, B_HEX, "0".repeat(64)),
+                        new Log(FAKE_TOKEN_HEX.substring(2), List.of(oftSent), "")), List.of())).extract();
+        assertTrue(r.approvals().isEmpty());
+        assertTrue(r.contractEvents().isEmpty());
+    }
 }

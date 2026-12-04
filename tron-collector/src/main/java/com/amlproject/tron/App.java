@@ -22,6 +22,8 @@ import com.amlproject.tron.store.RollupCommand;
 import com.amlproject.tron.store.Schema;
 import com.amlproject.tron.store.StoreConfig;
 import com.amlproject.tron.store.TokenBalances;
+import com.amlproject.tron.extract.BlockExtractor;
+import com.amlproject.tron.store.RefreshCommand;
 import com.amlproject.tron.store.WriterLock;
 import com.amlproject.tron.sync.SyncCommand;
 import picocli.CommandLine;
@@ -73,8 +75,8 @@ import java.util.concurrent.Callable;
         description = "AML 第一层：从 TRON 节点取块，解析后写进 ClickHouse",
         synopsisSubcommandLabel = "<命令>",
         subcommands = {App.Probe.class, App.Parse.class, App.Capture.class, App.Coverage.class, App.SchemaCommand.class,
-                App.Ingest.class, App.Rollup.class, App.Sync.class, App.Balance.class, App.CompareSources.class,
-                CommandLine.HelpCommand.class},
+                App.Ingest.class, App.Refresh.class, App.Rollup.class, App.Sync.class, App.Balance.class,
+                App.CompareSources.class, CommandLine.HelpCommand.class},
         footer = {"", "每个命令的参数: java -jar target/tron-collector.jar <命令> --help",
                 "配置: 默认值在 src/main/resources/application.properties；",
                 "      Key、密码写在 config/local.properties（照着 .example 复制一份）"})
@@ -403,6 +405,44 @@ public final class App implements Runnable {
                 ClickHouseWriter writer = new ClickHouseWriter(ch, StoreConfig.sourceName(config));
                 try (WriterLock lock = WriterLock.acquire(WriterLock.defaultDir(), ch.database())) {
                     return new IngestCommand(client, writer, out()).run(block, count, batch, reingest) ? 0 : 1;
+                }
+            }
+        }
+    }
+
+    @Command(name = "refresh", sortOptions = false,
+            description = {"解析规则升级后，把按旧规则写的块撤销提交、删掉旧明细，回填会按新规则重写",
+                    "要先停 sync；先用 --dry-run 看看有多少"})
+    static final class Refresh extends Base {
+        @Option(names = "--below-version", paramLabel = "<n>",
+                description = "撤销解析版本低于它的块（默认当前程序的版本 ${DEFAULT-VALUE}）")
+        int belowVersion = BlockExtractor.VERSION;
+
+        @Option(names = "--from", paramLabel = "<block>", converter = BlockNumber.class, defaultValue = "0",
+                description = "只看这个块号及以后的（默认 ${DEFAULT-VALUE}）")
+        long from;
+
+        @Option(names = "--to", paramLabel = "<block>", converter = BlockNumber.class,
+                description = "只看这个块号及以前的（默认到库里最新的块）")
+        Long to;
+
+        @Option(names = "--dry-run", description = "只列出有多少块、哪几段，不删")
+        boolean dryRun;
+
+        @Override
+        public Integer call() throws IOException {
+            require(to == null || to >= from, "--to 不能小于 --from");
+            AppConfig config = loadConfig();
+            try (ClickHouseClient ch = new ClickHouseClient(StoreConfig.clickHouse(config))) {
+                out().println("ClickHouse: " + ch.describe());
+                if (!Schema.exists(ch)) {
+                    out().println("✗ 库 " + ch.database() + " 里还没有表，请先运行 schema 命令");
+                    return 1;
+                }
+                ClickHouseWriter writer = new ClickHouseWriter(ch, StoreConfig.sourceName(config));
+                try (WriterLock lock = WriterLock.acquire(WriterLock.defaultDir(), ch.database())) {
+                    new RefreshCommand(writer, out()).run(belowVersion, from, to, dryRun);
+                    return 0;
                 }
             }
         }

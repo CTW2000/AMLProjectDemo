@@ -93,6 +93,29 @@ Flyway 在 ClickHouse 上也没有锁，所以要守几条规矩（第一条 Fly
 入库后直接查 transfers、address_transfers 等明细表时，只看 blocks 里有的块：写到一半失败的块，
 明细可能已经在表里、但还没提交（下次写同一段块时会被清掉）。
 
+解析版本 2（2026-12-04）新增：
+- `token_approvals`：TRC20 授权（Approval 事件，谁允许谁花自己哪个代币、额度多少；额度 0 是撤销授权）。
+  4 个 topic 的（NFT 的 TRC721 授权）和格式不对的照旧原样进 `unparsed_logs`。
+- `transactions.memo`：交易备注（`raw_data.data`），按节点给的十六进制原样存（小写、不带 0x），
+  不一定是文本，要看文字用 `unhex(memo)`。
+- `contract_events`：白名单里的合约事件原样存（跨链桥 LayerZero 的 PacketSent / OFTSent、JustLend 能量租赁、
+  USDC 的黑名单）。只按 topic0 认事件、不认合约，所以同名事件谁发的都会存，用 `contract` 列筛。
+  白名单在代码里（`ContractEvents.ALLOWLIST`），改它也算改解析规则。
+- `blocks.extractor_version`：写这个块时的解析版本。加这一列之前写的块是 1。
+
+解析规则一改（输出会变的改动：新表、新列、新白名单、改解析），就把 `BlockExtractor.VERSION` 加 1，
+上线后用 `refresh` 把按旧规则写的块变回「没写过」，回填会把它们当缺口按新规则重写：
+
+```bash
+java -jar target/tron-collector.jar refresh --dry-run            # 只列出解析版本低于当前版本的块：多少个、哪几段
+java -jar target/tron-collector.jar refresh                      # 撤销这些块的提交，删掉它们的旧明细
+java -jar target/tron-collector.jar refresh --from 80000000 --to 88000000   # 只处理这一段块号
+```
+
+`refresh` 要先停 sync（它也拿写入锁），也要先停每日快照：快照赶上删到一半的时候，拍到的是半截数据。
+重写完之前这些块查不到；如果库里所有块都是旧版本，`refresh` 之后库是空的，sync 会从最新块开始跟，
+旧块靠回填（`--backfill-from`）补回来。
+
 每个阶段做了什么、要懂的概念、怎么验证的、独立审查发现了什么，都整理在一份文档里：
 [AML 平台：阶段 0–1 汇总](https://claude.ai/artifact/RvyFhbWhUyQZzfuzw5vmnJ)（claude.ai 上的私有文档）。
 仓库里不再单独放学习笔记和审查记录，以后的阶段也加到这份文档里。
