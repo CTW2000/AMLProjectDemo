@@ -39,5 +39,14 @@ systemctl --user start aml-backup            # 立刻备份一次（结果看 /h
 bash ~/deploy/05-restore-check.sh             # 恢复演练
 ```
 
+这台服务器的硬盘很慢（2026-12-04 实测：一次写要等 2.5–9 秒，每秒只能完成 0–25 次读写），
+所以 sync 不按默认每 3 秒写一小批，改成每 5 分钟写一批、每批最多 100 个块，写库次数少几十倍。
+第 3 步之前在 `~/tron-collector/config/local.properties` 里加两行（03 脚本不会动它们）：
+
+```properties
+sync.tail.poll-interval-ms=300000
+sync.tail.batch-blocks=100
+```
+
 注：连库测试里有两个是给测试环境用的（要求测试库不是 UTC 时区、用 system.query_log 做证据），
 在这份生产配置上会失败，属正常；程序本身只用到 system.settings 和 system.tables。
