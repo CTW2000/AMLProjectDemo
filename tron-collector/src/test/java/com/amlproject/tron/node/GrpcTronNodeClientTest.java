@@ -267,6 +267,38 @@ class GrpcTronNodeClientTest {
     }
 
     @Test
+    void getBlocksAndReceiptsAtTheSameTimeFromManyThreads() throws Exception {
+        // sync 回填（5f188d7 起）：一批的 getBlocks 和每块的 getTransactionInfos 一起交给同一个虚拟线程池。
+        // 共享 channel / stub、原子计数器；getBlocks 严格返回 [start, end) 按块号排好，sync 按块号把块和回执配对
+        int batches = 4;
+        int size = 20; // 块 1–80，都不比固化块 100 新
+        client.latestSolidifiedBlockNumber(); // 先知道最新固化块，下面的请求数才确定
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            List<Future<List<Block>>> blockFutures = new ArrayList<>();
+            List<Future<List<TransactionInfo>>> infoFutures = new ArrayList<>();
+            for (int b = 0; b < batches; b++) {
+                long start = 1 + (long) b * size;
+                blockFutures.add(pool.submit(() -> client.getBlocks(start, start + size)));
+                for (long n = start; n < start + size; n++) {
+                    long num = n;
+                    infoFutures.add(pool.submit(() -> client.getTransactionInfos(num)));
+                }
+            }
+            for (int b = 0; b < batches; b++) {
+                List<Block> got = blockFutures.get(b).get();
+                assertEquals(size, got.size());
+                for (int i = 0; i < size; i++) {
+                    assertEquals(1 + (long) b * size + i, got.get(i).number(), "按块号排好、不多不少");
+                }
+            }
+            for (int i = 0; i < infoFutures.size(); i++) {
+                assertEquals(1 + i, infoFutures.get(i).get().get(0).blockNumber());
+            }
+        }
+        assertEquals(1 + 2L * batches * size, client.requestCount(), "每块一次取块、一次取回执，原子计数不丢");
+    }
+
+    @Test
     void manyThreadsAtOnce() throws Exception {
         // sync 回填最多 64 个虚拟线程同时取回执
         try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {

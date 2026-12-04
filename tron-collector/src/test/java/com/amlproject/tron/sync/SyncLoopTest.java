@@ -7,6 +7,8 @@ import com.amlproject.tron.sync.SyncFakes.FakeChain;
 import com.amlproject.tron.sync.SyncFakes.FakeSink;
 import com.amlproject.tron.sync.SyncFakes.FakeTicker;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.PrintStream;
@@ -445,10 +447,11 @@ class SyncLoopTest {
         assertTrue(output().contains("跟块卡了"), output());
     }
 
-    @Test
-    void aNodeErrorOnAnOldBlockOnlyFailsThatBlockInBackfill() {
+    @ParameterizedTest(name = "parallel-requests = {0}")
+    @ValueSource(ints = {1, 4})
+    void aNodeErrorOnAnOldBlockOnlyFailsThatBlockInBackfill(int parallel) {
         chain.nodeErrorReceipts.add(HEIGHT - 10);
-        SyncSettings s = with(backfill(HEIGHT - 100), 0, -1, 0);
+        SyncSettings s = tune(with(backfill(HEIGHT - 100), 0, -1, 0), Duration.ZERO, 0, parallel);
 
         SyncLoop.Result r = run(s, Duration.ofMinutes(30));
 
@@ -710,6 +713,66 @@ class SyncLoopTest {
         assertEquals(List.of(), sink.writtenTwice());
         assertTrue(output().contains("2 块暂时取不到"), output());
         assertTrue(output().contains("回填完成"), output());
+    }
+
+    @Test
+    void parallelBackfillFetchesABatchsBlocksAndItsReceiptsTogetherWithinTheSameLimit() {
+        // 服务器实测：一批 100 块的取块要 1.3–1.5 秒，回执只要块号、不用等块，所以两者一起发；节点上同时的请求数不变
+        chain.isBackfill = n -> n >= 0 && n < HEIGHT;
+        chain.blocksSleepMs = 100;
+        chain.receiptsSleepMs = 5;
+        SyncSettings s = tune(with(backfill(HEIGHT - 300), 0, -1, 0), Duration.ZERO, 0, 4);
+
+        SyncLoop.Result r = run(s, Duration.ofMinutes(10));
+
+        assertEquals(0, r.exitCode(), output());
+        assertEquals(List.of(), sink.gaps(HEIGHT - 300, HEIGHT), "一起取，照样一块不缺");
+        assertEquals(List.of(), sink.writtenTwice(), "每块只写一次");
+        assertTrue(chain.receiptsWhileBlocksInFlight.get() > 0, "取块还在路上时回执已经在取");
+        int max = chain.maxRequestsInFlight.get();
+        assertTrue(max >= 2 && max <= 4, "取块和取回执合计，同时在路上的请求 ≤ 4: " + max);
+        assertTrue(output().contains("回填每批平均（最近 "), output());
+    }
+
+    @Test
+    void whenAParallelBatchsBlocksCannotBeFetchedItsQueuedReceiptRequestsAreDroppedAndTheBatchIsRetried() {
+        chain.isBackfill = n -> n >= 0 && n < HEIGHT;
+        chain.receiptsSleepMs = 50;
+        chain.backfillBlocksFailures = 1;
+        SyncSettings s = tune(with(backfill(HEIGHT - 100), 0, -1, 0), Duration.ZERO, 0, 4);
+
+        SyncLoop.Result r = run(s, Duration.ofMinutes(20));
+
+        assertEquals(0, r.exitCode(), output());
+        assertEquals(List.of(), sink.gaps(HEIGHT - 100, HEIGHT), "下一轮补上: " + output());
+        assertEquals(List.of(), sink.writtenTwice());
+        assertEquals(1, chain.failedBlockRanges.size());
+        long[] failed = chain.failedBlockRanges.get(0);
+        long size = failed[1] - failed[0];
+        long receipts = chain.receiptRequests.stream().filter(n -> n >= failed[0] && n < failed[1]).count();
+        // 重取时每块 1 次；失败那次最多是已经在路上的 3 个，排队的取消掉，不白发
+        assertTrue(receipts >= size && receipts <= size + 4, "这批块的回执请求次数 " + receipts + "（一批 " + size + " 块）");
+        assertTrue(output().contains(size + " 块暂时取不到") && output().contains("模拟：取块"), output());
+    }
+
+    @Test
+    void theStatusLineShowsWhereABackfillBatchSpendsItsTime() {
+        // 一个一个取，三步的用时才确定、互不相同：取块 1.4 秒，20 块回执各 10 毫秒，写库 0.3 秒
+        chain.isBackfill = n -> n >= 0 && n < HEIGHT;
+        chain.blocksFakeTime = Duration.ofMillis(1_400);
+        chain.receiptsFakeTime = Duration.ofMillis(10);
+        sink.onWrite = () -> ticker.advance(Duration.ofMillis(300));
+        SyncSettings s = with(backfill(HEIGHT - 2_000), 0, -1, 0);
+
+        run(s, Duration.ofMinutes(10));
+
+        String line = output().lines().filter(l -> l.contains("回填每批平均")).findFirst().orElse("没有这一行");
+        assertTrue(line.matches(".*最近 \\d+ 批，共 [\\d,]+ 块）：取块 1\\.40 秒，块和回执都到 1\\.60 秒，写库 0\\.30 秒"), line);
+        long lines = output().lines().filter(l -> l.contains("回填每批平均")).count();
+        long batches = output().lines().filter(l -> l.contains("回填每批平均"))
+                .mapToLong(l -> Long.parseLong(l.replaceAll(".*最近 (\\d+) 批.*", "$1"))).sum();
+        assertTrue(lines >= 2, "每个状态行各算各的: " + output());
+        assertEquals(2_000 / 20, batches, "每批只算进一个状态行（打印后清零）");
     }
 
     // ------------------------------------------------------------------ 内部交易检查

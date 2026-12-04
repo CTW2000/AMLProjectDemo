@@ -35,7 +35,8 @@ final class SyncFakes {
 
     /** 假时钟：sleep 只把时间往前拨，几秒能「跑」完几天。 */
     static final class FakeTicker implements Ticker {
-        long nanos = 1_000_000_000_000L;
+        /** volatile：并行回填时取块的线程也会读它（测用时的钩子还会拨它）。 */
+        volatile long nanos = 1_000_000_000_000L;
         final long wallStartMs = 1_764_720_000_000L; // 2025-12-03 00:00 UTC
 
         @Override
@@ -198,13 +199,53 @@ final class SyncFakes {
             return n <= latest() ? Optional.of(block(n)) : Optional.empty();
         }
 
+        /** 回填取块时在里面停多久（真实时间，毫秒），让它和回执请求真的叠在一起；0 = 不停。 */
+        volatile long blocksSleepMs;
+        /** 回填取块时把假时钟往前拨多少（测「每批用时」）；null = 不拨。 */
+        volatile Duration blocksFakeTime;
+        /** 回填取回执时把假时钟往前拨多少；只在一个一个取时用（并行时几个线程一起拨，结果不确定）。 */
+        volatile Duration receiptsFakeTime;
+        /** 接下来几次回填取块抛 NodeException（像重试用完的 502）。 */
+        int backfillBlocksFailures;
+        /** 回填取块失败过的区间 [start, end)，按顺序。 */
+        final List<long[]> failedBlockRanges = new ArrayList<>();
+        final AtomicInteger blocksInFlight = new AtomicInteger();
+        /** 所有取块、取回执请求合计，同时在路上最多有过几个。 */
+        final AtomicInteger requestsInFlight = new AtomicInteger();
+        final AtomicInteger maxRequestsInFlight = new AtomicInteger();
+        /** 回填取回执时，同时有取块请求在路上的次数（> 0 说明取块和取回执是一起发的）。 */
+        final AtomicInteger receiptsWhileBlocksInFlight = new AtomicInteger();
+
         @Override
         public List<Block> getBlocks(long start, long end) {
             if (end - start < 1 || end - start > MAX_BLOCK_RANGE) {
                 throw new IllegalArgumentException("bad range");
             }
+            maxRequestsInFlight.accumulateAndGet(requestsInFlight.incrementAndGet(), Math::max);
+            blocksInFlight.incrementAndGet();
+            try {
+                if (isBackfill.test(start)) {
+                    pause(blocksSleepMs);
+                    Duration t = blocksFakeTime;
+                    if (t != null) {
+                        ticker.advance(t);
+                    }
+                }
+                return blocksLocked(start, end);
+            } finally {
+                blocksInFlight.decrementAndGet();
+                requestsInFlight.decrementAndGet();
+            }
+        }
+
+        private synchronized List<Block> blocksLocked(long start, long end) {
             count(start);
             getBlocksCalls++;
+            if (backfillBlocksFailures > 0 && isBackfill.test(start)) {
+                backfillBlocksFailures--;
+                failedBlockRanges.add(new long[]{start, end});
+                throw new NodeException("模拟：取块 [" + start + ", " + end + ") 时 HTTP 502，重试 5 次仍失败");
+            }
             if (end - 1 > latest()) {
                 throw new IncompleteDataException("块 " + (end - 1) + " 还没固化");
             }
@@ -213,6 +254,18 @@ final class SyncFakes {
                 list.add(block(n));
             }
             return list;
+        }
+
+        private static void pause(long ms) {
+            if (ms <= 0) {
+                return;
+            }
+            try {
+                Thread.sleep(ms);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
         }
 
         /** 取回执时在里面停多久（真实时间，毫秒），让并行的请求真的叠在一起；0 = 不停。 */
@@ -227,19 +280,23 @@ final class SyncFakes {
         @Override
         public List<TransactionInfo> getTransactionInfos(long n) {
             maxReceiptsInFlight.accumulateAndGet(receiptsInFlight.incrementAndGet(), Math::max);
+            maxRequestsInFlight.accumulateAndGet(requestsInFlight.incrementAndGet(), Math::max);
             receiptThreads.add(Thread.currentThread().toString());
+            if (isBackfill.test(n) && blocksInFlight.get() > 0) {
+                receiptsWhileBlocksInFlight.incrementAndGet();
+            }
             try {
-                if (receiptsSleepMs > 0 && isBackfill.test(n)) {
-                    try {
-                        Thread.sleep(receiptsSleepMs);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new IllegalStateException(e);
+                if (isBackfill.test(n)) {
+                    pause(receiptsSleepMs);
+                    Duration t = receiptsFakeTime;
+                    if (t != null) {
+                        ticker.advance(t);
                     }
                 }
                 return receiptsLocked(n);
             } finally {
                 receiptsInFlight.decrementAndGet();
+                requestsInFlight.decrementAndGet();
             }
         }
 
@@ -306,9 +363,13 @@ final class SyncFakes {
         int committedFailures;
         /** 写到这些块时抛 IllegalStateException（解析器没见过的数据之类，不是库的问题）。 */
         final Set<Long> poison = new HashSet<>();
+        /** 每次 write 开头调一下（测「每批用时」时拨假时钟）。 */
+        Runnable onWrite = () -> {
+        };
 
         @Override
         public WriteResult write(List<BlockWithReceipts> blocks) {
+            onWrite.run();
             if (unavailableTimes > 0) {
                 unavailableTimes--;
                 throw new StoreUnavailableException("模拟：ClickHouse 连不上", null);

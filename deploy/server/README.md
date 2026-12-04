@@ -72,7 +72,7 @@ sync.tail.batch-blocks=100
   这台服务器上用节点自己的 cgroup：`/sys/fs/cgroup/system.slice/tron-fullnode.service/io.pressure`（aml 读得到），
   它高说明节点的进程全都卡在等硬盘。第一次暂停打一行日志，之后的次数和时长在状态行里。
 
-速度：`sync.backfill.parallel-requests` 同时取几个块的回执（默认 1），总速度还受 `node.http.max-requests-per-second`
+速度：`sync.backfill.parallel-requests` 回填同时发几个请求（取块和取回执合计，默认 1；大于 1 时一批的块和回执一起取），总速度还受 `node.http.max-requests-per-second`
 （默认 10，这台要调高）和 `sync.backfill.requests-per-day`（0 = 不限）限制。改这些都要重启 aml-sync，
 两个会话说好了再动；先试跑、看节点每分钟追多少块、iostat、PSI，再定档位和刹车门槛。
 

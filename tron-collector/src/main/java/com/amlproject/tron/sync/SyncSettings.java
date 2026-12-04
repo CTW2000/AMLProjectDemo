@@ -52,7 +52,7 @@ public record SyncSettings(
         Duration statusInterval,
         Duration rollupInterval) {
 
-    /** 同时在节点上的回执请求最多这么多：再多节点也是排队，只会占着连接。 */
+    /** 回填同时在节点上的请求（取块和取回执合计）最多这么多：再多节点也是排队，只会占着连接。 */
     public static final int MAX_PARALLEL_REQUESTS = 64;
 
     public SyncSettings {
