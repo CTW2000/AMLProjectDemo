@@ -53,8 +53,9 @@ java -jar target/tron-collector.jar rollup                    # 重算已写全�
 ```
 
 持续同步（阶段 3）：一直跑，跟新块写库；空闲时按每日额度从新往旧补库里的缺口，每小时算日汇总。Ctrl-C 停。
-节点的最新固化块比现在晚超过 10 分钟（自建节点在追块，或者没问到节点）时回填自动暂停，回到 5 分钟以内再继续，
-跟新块照常（`sync.backfill.max-node-lag-ms`，0 = 不看）：回填读的老块也压在节点的硬盘上，节点追块优先。
+回填读的老块也压在节点的硬盘上，所以有两种自动刹车（超过上限暂停，回到一半以内再继续，跟新块照常）：节点的最新固化块
+比现在晚超过 10 分钟（`sync.backfill.max-node-lag-ms`，0 = 不看），或者硬盘压力（Linux PSI 的 full avg10）超过
+`sync.backfill.max-io-pressure`（默认 0 = 不看）。`sync.backfill.parallel-requests` 设回填同时取几个块的回执。
 
 ```bash
 java -jar target/tron-collector.jar sync --dry-run --max-minutes 10   # 先试：只取数、解析，不写库
