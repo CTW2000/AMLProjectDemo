@@ -303,9 +303,8 @@ public final class GrpcTronNodeClient implements TronNodeClient {
                     Thread.currentThread().interrupt();
                     throw new NodeException("等待节点响应时被中断", e);
                 }
-                Status.Code code = e.getStatus().getCode();
                 lastError = describe(e.getStatus());
-                if (!isRetryable(code)) {
+                if (!isRetryable(e.getStatus())) {
                     throw new NodeException(method + " 失败: " + lastError + hintFor(e.getStatus()), e);
                 }
             }
@@ -325,11 +324,14 @@ public final class GrpcTronNodeClient implements TronNodeClient {
      * UNKNOWN、INTERNAL 是节点代码里抛了异常（比如回执读不出来），偶发的也重试，次数用尽再报错。
      * 其余（参数不对、接口不存在、权限）重试也不会好。
      *
-     * <p>注意 RESOURCE_EXHAUSTED 也可能是我们这边：节点返回的消息超过 node.grpc.max-inbound-message-mb。
-     * 这种重试没用，但分不清，就重试到次数用完，报错里给提示。
+     * <p>RESOURCE_EXHAUSTED 也可能是我们这边：节点返回的消息超过 node.grpc.max-inbound-message-mb。
+     * 再要一次还是这么大，所以认出来就不重试（认不出来时退回到重试，最多白费几次）。
      */
-    static boolean isRetryable(Status.Code code) {
-        return switch (code) {
+    static boolean isRetryable(Status status) {
+        if (tooLarge(status)) {
+            return false;
+        }
+        return switch (status.getCode()) {
             case UNAVAILABLE, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED, ABORTED, UNKNOWN, INTERNAL -> true;
             default -> false;
         };
@@ -349,13 +351,18 @@ public final class GrpcTronNodeClient implements TronNodeClient {
         if (status.getCause() != null) {
             text += " ← " + HttpTronNodeClient.describe(status.getCause());
         }
-        // 消息超限时 grpc-java 的说法（1.86 实测）：「gRPC message exceeds maximum size 4194304: 5242945」；老版本是「larger than max」
-        if (status.getCode() == Status.Code.RESOURCE_EXHAUSTED && d != null
-                && (d.contains("exceeds maximum size") || d.contains("larger than max"))) {
+        if (tooLarge(status)) {
             text += "（提示：节点返回的消息超过了 node.grpc.max-inbound-message-mb，调大它）";
         }
         String oneLine = text.replaceAll("\\s+", " ").trim();
         return oneLine.length() <= 300 ? oneLine : oneLine.substring(0, 300) + "…";
+    }
+
+    /** 消息超限时 grpc-java 的说法（1.86 实测）：「gRPC message exceeds maximum size 4194304: 5242945」；老版本是「larger than max」。 */
+    private static boolean tooLarge(Status status) {
+        String d = status.getDescription();
+        return status.getCode() == Status.Code.RESOURCE_EXHAUSTED && d != null
+                && (d.contains("exceeds maximum size") || d.contains("larger than max"));
     }
 
     private static void sleep(Duration d) {

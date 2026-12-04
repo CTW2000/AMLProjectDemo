@@ -251,12 +251,14 @@ class GrpcTronNodeClientTest {
     @Test
     void responsesLargerThanTheLimitFailWithAHint() {
         client.close();
-        client = client(Duration.ofSeconds(5), 1, 4);
+        client = client(Duration.ofSeconds(5), 3, 4);
         TransactionInfoList big = infos(7, 5, 1024 * 1024); // 约 5 MB，超过 4 MB
         reply("solidity/GetTransactionInfoByBlockNum", new Ok(big));
         NodeException e = assertThrows(NodeException.class, () -> client.getTransactionInfos(7));
         assertTrue(e.getMessage().contains("RESOURCE_EXHAUSTED"), e.getMessage());
         assertTrue(e.getMessage().contains("max-inbound-message-mb"), e.getMessage());
+        // 再要一次还是这么大：不重试，免得节点每次都重读、重发这条大消息
+        assertEquals(1, client.requestCount(), "超限不重试");
 
         client.close();
         client = client(Duration.ofSeconds(5), 1, 64);

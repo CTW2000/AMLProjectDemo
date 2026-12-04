@@ -111,7 +111,7 @@ public final class GrpcJson {
             Any parameter = c.getParameter();
             JsonNode value;
             try {
-                value = contractValue(c.getType(), parameter);
+                value = contractValue(c, parameter);
             } catch (InvalidProtocolBufferException e) {
                 continue; // 节点也是这样：解不开的合约整条不打印
             }
@@ -135,8 +135,16 @@ public final class GrpcJson {
     }
 
     /** 合约参数解成具体类型后打印；节点上没有对应类的类型返回 null。类型网址对不上时抛异常（Any.unpack 的规矩）。 */
-    private static JsonNode contractValue(ContractType type, Any parameter) throws InvalidProtocolBufferException {
-        if (type == ContractType.UNRECOGNIZED || NO_CLASS_ON_NODE.contains(type)) {
+    private static JsonNode contractValue(Transaction.Contract c, Any parameter) throws InvalidProtocolBufferException {
+        ContractType type = c.getType();
+        if (type == ContractType.UNRECOGNIZED) {
+            // 节点自己不认识的类型上不了链（没有执行器），所以这只会是节点比我们的 .proto 新。
+            // 新节点的 HTTP 会打印类型名和参数；我们打成 UNRECOGNIZED 就悄悄少了一段，宁可报错
+            throw new NodeException("不认识合约类型编号 " + c.getTypeValue()
+                    + "：节点可能升级了，按 src/main/protobuf/README.md 重新复制 .proto 并跑 compare-sources；"
+                    + "在那之前先用 node.type=http");
+        }
+        if (NO_CLASS_ON_NODE.contains(type)) {
             return null;
         }
         Message prototype = CONTRACT_PROTOTYPES.get(type.name());
@@ -177,7 +185,7 @@ public final class GrpcJson {
             case UINT64, FIXED64 -> (Long) v >= 0 ? number((Long) v)
                     : F.numberNode(new BigInteger(Long.toUnsignedString((Long) v)));
             case BOOL -> F.booleanNode((Boolean) v);
-            case STRING -> F.textNode((String) v);
+            case STRING -> F.textNode(upToUFFFF((String) v));
             case BYTES -> F.textNode(hex((ByteString) v));
             case ENUM -> F.textNode(((EnumValueDescriptor) v).getName());
             case MESSAGE, GROUP -> message((Message) v);
@@ -185,6 +193,15 @@ public final class GrpcJson {
             case FLOAT, DOUBLE -> throw new NodeException("收到了小数字段 " + f.getFullName()
                     + "，HTTP 和 gRPC 的 JSON 写法可能不一样，先用 compare-sources 比对");
         };
+    }
+
+    /**
+     * 节点 JsonFormat.escapeText 用 StringCharacterIterator 遍历字符串，U+FFFF 正好是它的结束标记：
+     * HTTP 里这个字符和它后面的都没了（节点源码注释说对 proto string 字段故意保留）。照做，入库的文本才一样。
+     */
+    private static String upToUFFFF(String s) {
+        int i = s.indexOf(Character.MAX_VALUE);
+        return i < 0 ? s : s.substring(0, i);
     }
 
     /** 和 Jackson 读 JSON 数字时一样：int 放得下用 IntNode，否则 LongNode。 */

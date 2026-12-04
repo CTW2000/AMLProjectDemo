@@ -145,15 +145,32 @@ class GrpcJsonTest {
     }
 
     @Test
-    void unknownContractTypeNumberIsPrintedAsUnrecognized() throws IOException {
+    void unknownContractTypeNumberFailsLoudly() {
+        // 节点自己不认识的类型上不了链（没有执行器）；我们不认识，说明节点比 src/main/protobuf 新。
+        // 新节点的 HTTP 会打印类型名和参数，我们打成 UNRECOGNIZED 就悄悄少了一段数据，所以报错
         Protocol.Transaction t = Protocol.Transaction.newBuilder()
                 .setRawData(Protocol.Transaction.raw.newBuilder()
                         .addContract(Protocol.Transaction.Contract.newBuilder().setTypeValue(99)
                                 .setParameter(Any.pack(BalanceContract.TransferContract.getDefaultInstance()))))
                 .build();
-        JsonNode c = GrpcJson.transaction(t, TXID).at("/raw_data/contract/0");
-        assertEquals(json("""
-                {"parameter":{"type_url":"type.googleapis.com/protocol.TransferContract"},"type":"UNRECOGNIZED"}"""), c);
+        NodeException e = org.junit.jupiter.api.Assertions.assertThrows(NodeException.class,
+                () -> GrpcJson.transaction(t, TXID));
+        assertTrue(e.getMessage().contains("99"), e.getMessage());
+    }
+
+    @Test
+    void stringsStopAtUFFFFLikeTheNodesEscapeText() {
+        // 节点 JsonFormat.escapeText 用 StringCharacterIterator 遍历，U+FFFF 正好是它的结束标记：
+        // HTTP 里这个字符和后面的全都没了（节点源码注释说对 proto string 字段故意保留这个行为）。
+        // 权限名任何人都能写，进 account_events.permissions_json
+        Permission owner = Permission.newBuilder().setType(Permission.PermissionType.Owner)
+                .setPermissionName("own\uFFFFer").setThreshold(1)
+                .addKeys(Key.newBuilder().setAddress(OWNER).setWeight(1)).build();
+        var update = AccountContract.AccountPermissionUpdateContract.newBuilder()
+                .setOwnerAddress(OWNER).setOwner(owner).build();
+        JsonNode v = GrpcJson.transaction(tx(ContractType.AccountPermissionUpdateContract, update, 0), TXID)
+                .at("/raw_data/contract/0/parameter/value");
+        assertEquals("own", v.at("/owner/permission_name").asText());
     }
 
     @Test

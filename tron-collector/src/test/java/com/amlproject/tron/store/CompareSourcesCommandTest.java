@@ -54,6 +54,10 @@ class CompareSourcesCommandTest {
     private HttpServer httpServer;
     private UnaryOperator<String> tamperBlock = s -> s;
     private UnaryOperator<String> tamperInfos = s -> s;
+    /** 两边都没有回执（比如节点缺回执历史）。 */
+    private boolean noReceipts;
+    /** 两边都没有的块。 */
+    private java.util.Set<Long> missing = java.util.Set.of();
 
     static BlockExtention block(long n) {
         Protocol.Transaction tx = Protocol.Transaction.newBuilder()
@@ -70,6 +74,8 @@ class CompareSourcesCommandTest {
         return BlockExtention.newBuilder()
                 .setBlockHeader(Protocol.BlockHeader.newBuilder().setRawData(Protocol.BlockHeader.raw.newBuilder()
                         .setNumber(n).setTimestamp(1_764_000_000_000L + n * 3000)
+                        // 父块哈希要有：没有的话映射成行时两边都报同样的错，以前会被当成「一致」（审查 P2）
+                        .setParentHash(ByteString.copyFrom(HEX.parseHex(String.format("%064x", n - 1))))
                         .setWitnessAddress(ByteString.copyFrom(HEX.parseHex("41" + "cc".repeat(20))))))
                 .setBlockid(ByteString.copyFrom(new byte[32]))
                 .addTransactions(TransactionExtention.newBuilder().setTransaction(tx)
@@ -99,13 +105,14 @@ class CompareSourcesCommandTest {
 
                     @Override
                     public void getBlockByNum2(NumberMessage r, StreamObserver<BlockExtention> o) {
-                        o.onNext(r.getNum() <= HEAD ? block(r.getNum()) : BlockExtention.getDefaultInstance());
+                        o.onNext(r.getNum() <= HEAD && !missing.contains(r.getNum())
+                                ? block(r.getNum()) : BlockExtention.getDefaultInstance());
                         o.onCompleted();
                     }
 
                     @Override
                     public void getTransactionInfoByBlockNum(NumberMessage r, StreamObserver<TransactionInfoList> o) {
-                        o.onNext(infos(r.getNum()));
+                        o.onNext(noReceipts ? TransactionInfoList.getDefaultInstance() : infos(r.getNum()));
                         o.onCompleted();
                     }
                 })
@@ -127,9 +134,10 @@ class CompareSourcesCommandTest {
             String reply = switch (path) {
                 case "/walletsolidity/getnowblock" -> GrpcJson.block(block(HEAD)).toString();
                 case "/wallet/getnowblock" -> GrpcJson.block(block(HEAD + 19)).toString();
-                case "/walletsolidity/getblockbynum" -> tamperBlock.apply(GrpcJson.block(block(num)).toString());
+                case "/walletsolidity/getblockbynum" ->
+                        missing.contains(num) ? "{}" : tamperBlock.apply(GrpcJson.block(block(num)).toString());
                 case "/walletsolidity/gettransactioninfobyblocknum" ->
-                        tamperInfos.apply(GrpcJson.transactionInfos(infos(num)).toString());
+                        noReceipts ? "[]" : tamperInfos.apply(GrpcJson.transactionInfos(infos(num)).toString());
                 default -> "{}";
             };
             byte[] bytes = reply.getBytes(StandardCharsets.UTF_8);
@@ -221,11 +229,39 @@ class CompareSourcesCommandTest {
     }
 
     @Test
-    void aMissingReceiptIsFoundAsDifferentFailures() throws Exception {
+    void aMissingReceiptIsFound() throws Exception {
         tamperInfos = s -> "[]";
         String out = run(List.of(7L), false);
-        assertTrue(out.contains("HTTP 失败（IncompleteDataException"), out);
-        assertTrue(out.contains("gRPC 成功"), out);
+        assertTrue(out.contains("回执 JSON 不同：$ 长度不同：HTTP 0，gRPC 1"), out);
+    }
+
+    @Test
+    void aLaterFailureOnBothSidesDoesNotHideADifferenceInTheBlock() throws Exception {
+        // 两边都没有回执 → 两边都在核对时报同样的错；块里的金额不一样，不能被这个同样的错盖住
+        noReceipts = true;
+        tamperBlock = s -> s.replace("\"amount\":1007", "\"amount\":9999");
+        String out = run(List.of(7L), false);
+        assertTrue(out.contains("value.amount：HTTP 9999，gRPC 1007"), out);
+    }
+
+    @Test
+    void identicalTextButTheSameParseFailureIsNotAProof() throws Exception {
+        noReceipts = true;
+        String out = run(List.of(7L, 8L), false);
+        assertTrue(out.contains("0 个块完全一致，2 个原文一致、两边解析同样失败"), out);
+        assertTrue(out.contains("什么也没证明"), out);
+    }
+
+    @Test
+    void blocksNobodyHasProveNothing() throws Exception {
+        missing = java.util.Set.of(7L, 8L);
+        String out = run(List.of(7L, 8L), false);
+        assertTrue(out.contains("节点上还没有块 7"), out);
+        assertTrue(out.contains("什么也没证明"), out);
+        // 有一个真比上了，缺的块只是单独列出来
+        missing = java.util.Set.of(8L);
+        out = run(List.of(7L, 8L), true);
+        assertTrue(out.contains("1 个块完全一致，1 个原文一致、两边解析同样失败"), out);
     }
 
     @Test

@@ -337,6 +337,22 @@ public final class HttpTronNodeClient implements TronNodeClient {
                 BlockWithReceipts.of(block, HttpJsonParser.parseTransactionInfos(infosJson), coverage));
     }
 
+    /** 节点原样返回的块和回执 JSON，没解析。 */
+    public record RawJson(JsonNode blockJson, JsonNode transactionInfosJson) {
+    }
+
+    /**
+     * 只取块和回执的原始 JSON，不解析、不核对。compare-sources 用它先比原文：解析失败也不能挡住原文的比对。
+     */
+    public RawJson fetchRawJson(long number) {
+        requireNonNegative(number);
+        JsonNode blockJson = post(dataUrl, dataPrefix + "/getblockbynum", "{\"num\":" + number + "}",
+                HttpJsonParser::isBlockOrEmpty);
+        JsonNode infosJson = post(dataUrl, dataPrefix + "/gettransactioninfobyblocknum", "{\"num\":" + number + "}",
+                HttpJsonParser::isTransactionInfoListOrEmpty);
+        return new RawJson(blockJson, infosJson);
+    }
+
     @Override
     public HistoryCoverage historyCoverage() {
         return coverage;

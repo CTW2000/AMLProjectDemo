@@ -29,15 +29,18 @@ import java.util.TreeMap;
 /**
  * 换传输方式之前的比对：同一批块，用 HTTP 和 gRPC 各从节点取一遍，逐层比，必须完全一样才能切。只读，不写库。
  *
- * <p>比四层，前一层一样后一层才有意义，但每层都比（哪层先出差异，说明问题在哪一步）：
+ * <p>按顺序比，原文先比，后面哪一步失败都挡不住原文的比对：
  * <ol>
  *   <li><b>JSON 原文</b>：HTTP 返回的 JSON 和 gRPC 转出来的 JSON（{@link GrpcJson}）逐字相同，
  *       连字段顺序都一样（原样入库的合约参数文本受顺序影响）。只去掉 HTTP 才有的交易字段 contract_address</li>
- *   <li><b>数据模型</b>：两边解析出的块、交易、回执（{@link BlockWithReceipts}）相等</li>
+ *   <li><b>数据模型</b>：两边各自从自己的 JSON 树解析出的块、交易、回执（{@link BlockWithReceipts}）相等</li>
  *   <li><b>写库的行</b>：解析、映射后要写进每张表的每一行（包括内部转账的 log_index）相同。
  *       数据源名两边用同一个占位，那一列切换后本来就会变（用户定的：按地址记）</li>
- *   <li><b>出错也要一样</b>：一边取不到或解析失败时，另一边必须同样失败、报同样的错</li>
+ *   <li><b>出错也要一样</b>：原文一致、但解析或核对失败时（比如老块的 TRC10 用名字），两边必须报同样的错</li>
  * </ol>
+ *
+ * <p>只有「原文、模型、写库的行都一样」的块算证明了一致。原文一致、两边同样解析失败的块单独计数，不算证明；
+ * 有一边没取到的块算失败。所以全部通过需要：没有不一致、没有取不到的块，而且至少一个块完全一致。
  *
  * <p>同时记下两边的耗时和 gRPC 消息大小（给 node.grpc.max-inbound-message-mb 留余量用）。
  */
@@ -53,9 +56,19 @@ public final class CompareSourcesCommand {
     private final Duration pause;
     private final BlockExtractor extractor;
 
-    /** 一条路的结果；error 不为 null 时其余字段可能为空。 */
-    private record Side(String blockJson, String infosJson, BlockWithReceipts parsed, String rows,
-                        RuntimeException error, long nanos) {
+    /**
+     * 一条路取到的原文。block / infos 是这条路自己的 JSON 树（解析用）；blockText / infosText 是比原文用的文本
+     * （HTTP 去掉 contract_address、空回执统一成 []）。fetchError 不为 null 时没取到。
+     */
+    private record Raw(JsonNode block, JsonNode infos, String blockText, String infosText,
+                       RuntimeException fetchError, long nanos) {
+        static Raw failed(RuntimeException e, long nanos) {
+            return new Raw(null, null, null, null, e, nanos);
+        }
+    }
+
+    /** 一条路的 JSON 解析、核对、映射之后。error 不为 null 时解析或核对失败。 */
+    private record Parsed(BlockWithReceipts value, String rows, RuntimeException error) {
     }
 
     /** 汇总。 */
@@ -127,25 +140,40 @@ public final class CompareSourcesCommand {
         }
 
         int same = 0;
+        int sameFailure = 0;
         int different = 0;
-        int bothFailed = 0;
+        int unfetched = 0;
         int done = 0;
         for (long n : blocks) {
-            Side h = httpSide(n);
-            Side g = grpcSide(n);
+            Raw h = httpRaw(n);
+            Raw g = grpcRaw(n);
             httpNanos += h.nanos();
             grpcNanos += g.nanos();
-            String diff = compare(h, g);
-            if (diff == null && h.error() != null) {
-                bothFailed++;
-                out.printf("· 块 %,d：两边都失败，报错相同：%s%n", n, oneLine(h.error()));
-            } else if (diff == null) {
-                same++;
-                count(h.parsed());
-                countSecondLayerFields(h.blockJson(), h.infosJson());
-            } else {
+            if (h.fetchError() != null && g.fetchError() != null) {
+                unfetched++;
+                out.printf("✗ 块 %,d：两边都没取到，什么也没比上：HTTP %s；gRPC %s%n", n,
+                        oneLine(h.fetchError()), oneLine(g.fetchError()));
+            } else if (h.fetchError() != null || g.fetchError() != null) {
                 different++;
-                out.printf("✗ 块 %,d 不一致：%s%n", n, diff);
+                out.printf("✗ 块 %,d 不一致：HTTP %s，gRPC %s%n", n, fetchResult(h), fetchResult(g));
+            } else {
+                String diff = compareText(h, g);
+                Parsed hp = null;
+                if (diff == null) {
+                    hp = parse(n, h);
+                    diff = compareParsed(hp, parse(n, g));
+                }
+                if (diff != null) {
+                    different++;
+                    out.printf("✗ 块 %,d 不一致：%s%n", n, diff);
+                } else if (hp.error() != null) {
+                    sameFailure++;
+                    out.printf("· 块 %,d：原文一致，两边解析同样失败（不算证明）：%s%n", n, oneLine(hp.error()));
+                } else {
+                    same++;
+                    count(hp.value());
+                    countSecondLayerFields(h.blockText(), h.infosText());
+                }
             }
             done++;
             if (done % 50 == 0 && done < blocks.size()) {
@@ -157,22 +185,25 @@ public final class CompareSourcesCommand {
         }
 
         out.println();
-        out.printf("结果：%d 个块完全一致，%d 个两边都失败且报错相同，%d 个不一致%n", same, bothFailed, different);
+        out.printf("结果：%d 个块完全一致，%d 个原文一致、两边解析同样失败，%d 个不一致，%d 个两边都没取到%n",
+                same, sameFailure, different, unfetched);
         out.printf("覆盖：%,d 笔交易、%,d 条事件日志、%,d 条内部交易；交易类型 %s%n",
                 transactions, logs, internals, contractTypes);
         out.printf("第二层要用的字段：带备注（raw_data.data）的交易 %,d 笔；事件日志 Transfer %,d、Approval %,d、其它 %,d 条%n",
                 memos, transferLogs, approvalLogs, otherLogs);
-        int compared = same + bothFailed + different;
-        if (compared > 0) {
-            out.printf("耗时（取块 + 回执，含解析）：HTTP 平均 %.1f 毫秒/块，gRPC 平均 %.1f 毫秒/块%n",
-                    httpNanos / 1e6 / compared, grpcNanos / 1e6 / compared);
+        if (done > 0) {
+            out.printf("耗时（取块 + 回执，HTTP 含读 JSON，gRPC 含转 JSON，都不含解析）：HTTP 平均 %.1f 毫秒/块，"
+                    + "gRPC 平均 %.1f 毫秒/块%n", httpNanos / 1e6 / done, grpcNanos / 1e6 / done);
         }
         out.printf("gRPC 最大消息：块 %,d 字节（块 %,d），回执 %,d 字节（块 %,d）%n",
                 maxBlockBytes, maxBlockBytesAt, maxInfosBytes, maxInfosBytesAt);
         if (saveDir != null) {
             out.println("原始数据存在: " + saveDir);
         }
-        return different == 0;
+        if (same == 0) {
+            out.println("✗ 没有一个块两边都解析成功、完全一致，这次比对什么也没证明");
+        }
+        return different == 0 && unfetched == 0 && same > 0;
     }
 
     /**
@@ -189,79 +220,101 @@ public final class CompareSourcesCommand {
         }
     }
 
-    private Side httpSide(long n) {
+    private Raw httpRaw(long n) {
         long t0 = System.nanoTime();
+        HttpTronNodeClient.RawJson r;
         try {
-            HttpTronNodeClient.RawBlock r = http.fetchRaw(n);
-            long nanos = System.nanoTime() - t0;
-            ObjectNode block = r.blockJson().deepCopy();
-            stripHttpOnly(block);
-            // 节点对块号 ≤ 0 的回执请求直接回 {}，gRPC 回空数组；两者都是「没有回执」
-            JsonNode infos = r.transactionInfosJson();
-            String infosText = infos.isObject() && infos.isEmpty() ? "[]" : infos.toString();
-            if (saveDir != null) {
-                Files.writeString(saveDir.resolve("http-block-" + n + ".json"), r.blockJson().toString(),
-                        StandardCharsets.UTF_8);
-                Files.writeString(saveDir.resolve("http-txinfos-" + n + ".json"), infos.toString(),
-                        StandardCharsets.UTF_8);
-            }
-            return new Side(block.toString(), infosText, r.parsed(), rows(r.parsed()), null, nanos);
+            r = http.fetchRawJson(n);
+        } catch (RuntimeException e) {
+            return Raw.failed(e, System.nanoTime() - t0);
+        }
+        long nanos = System.nanoTime() - t0;
+        ObjectNode block = r.blockJson().deepCopy();
+        stripHttpOnly(block);
+        // 节点对块号 ≤ 0 的回执请求直接回 {}，gRPC 回空数组；两者都是「没有回执」
+        JsonNode infos = r.transactionInfosJson();
+        String infosText = infos.isObject() && infos.isEmpty() ? "[]" : infos.toString();
+        save("http-block-" + n + ".json", r.blockJson().toString().getBytes(StandardCharsets.UTF_8));
+        save("http-txinfos-" + n + ".json", infos.toString().getBytes(StandardCharsets.UTF_8));
+        return new Raw(r.blockJson(), infos, block.toString(), infosText, null, nanos);
+    }
+
+    /** gRPC 这边的「原文」= 节点给的 protobuf 经 {@link GrpcJson} 转成的 JSON；转不出来也算没取到。 */
+    private Raw grpcRaw(long n) {
+        long t0 = System.nanoTime();
+        GrpcTronNodeClient.RawBlock r;
+        JsonNode block;
+        JsonNode infos;
+        try {
+            r = grpc.fetchRaw(n);
+            block = GrpcJson.block(r.block());
+            infos = GrpcJson.transactionInfos(r.transactionInfos());
+        } catch (RuntimeException e) {
+            return Raw.failed(e, System.nanoTime() - t0);
+        }
+        long nanos = System.nanoTime() - t0;
+        long blockBytes = r.block().getSerializedSize();
+        long infosBytes = r.transactionInfos().getSerializedSize();
+        if (blockBytes > maxBlockBytes) {
+            maxBlockBytes = blockBytes;
+            maxBlockBytesAt = n;
+        }
+        if (infosBytes > maxInfosBytes) {
+            maxInfosBytes = infosBytes;
+            maxInfosBytesAt = n;
+        }
+        save("grpc-block-" + n + ".pb", r.block().toByteArray());
+        save("grpc-txinfos-" + n + ".pb", r.transactionInfos().toByteArray());
+        return new Raw(block, infos, block.toString(), infos.toString(), null, nanos);
+    }
+
+    private void save(String name, byte[] content) {
+        if (saveDir == null) {
+            return;
+        }
+        try {
+            Files.write(saveDir.resolve(name), content);
         } catch (IOException e) {
             throw new java.io.UncheckedIOException(e);
-        } catch (RuntimeException e) {
-            return new Side(null, null, null, null, e, System.nanoTime() - t0);
         }
     }
 
-    private Side grpcSide(long n) {
-        long t0 = System.nanoTime();
+    private static String fetchResult(Raw r) {
+        return r.fetchError() == null ? "取到了" : "没取到（" + oneLine(r.fetchError()) + "）";
+    }
+
+    /**
+     * 从这条路自己的 JSON 树解析（gRPC 那边 sync 也是直接解析树，不经过文本），核对块号和回执，映射成要写的行。
+     * 核对和 HttpTronNodeClient / GrpcTronNodeClient 取块、取回执时一样。
+     */
+    private Parsed parse(long n, Raw raw) {
         try {
-            GrpcTronNodeClient.RawBlock r = grpc.fetchRaw(n);
-            JsonNode blockJson = GrpcJson.block(r.block());
-            JsonNode infosJson = GrpcJson.transactionInfos(r.transactionInfos());
-            // 和 HttpTronNodeClient.fetchRaw 同样的解析和核对，报错文字也一样，两边失败时才能比报错
-            Block block = HttpJsonParser.parseBlock(blockJson)
+            Block block = HttpJsonParser.parseBlock(raw.block())
                     .orElseThrow(() -> new IncompleteDataException("节点上还没有块 " + n));
             if (block.number() != n) {
                 throw new NodeException("请求块 " + n + "，节点却返回了块 " + block.number());
             }
-            BlockWithReceipts parsed = BlockWithReceipts.of(block,
-                    HttpJsonParser.parseTransactionInfos(infosJson), grpc.historyCoverage());
-            long nanos = System.nanoTime() - t0;
-            long blockBytes = r.block().getSerializedSize();
-            long infosBytes = r.transactionInfos().getSerializedSize();
-            if (blockBytes > maxBlockBytes) {
-                maxBlockBytes = blockBytes;
-                maxBlockBytesAt = n;
+            List<TransactionInfo> infos = HttpJsonParser.parseTransactionInfos(raw.infos());
+            for (TransactionInfo info : infos) {
+                if (info.blockNumber() != n) {
+                    throw new NodeException("请求块 " + n + " 的回执，节点返回了块 " + info.blockNumber() + " 的回执");
+                }
             }
-            if (infosBytes > maxInfosBytes) {
-                maxInfosBytes = infosBytes;
-                maxInfosBytesAt = n;
-            }
-            if (saveDir != null) {
-                Files.write(saveDir.resolve("grpc-block-" + n + ".pb"), r.block().toByteArray());
-                Files.write(saveDir.resolve("grpc-txinfos-" + n + ".pb"), r.transactionInfos().toByteArray());
-            }
-            return new Side(blockJson.toString(), infosJson.toString(), parsed, rows(parsed), null, nanos);
-        } catch (IOException e) {
-            throw new java.io.UncheckedIOException(e);
+            BlockWithReceipts parsed = BlockWithReceipts.of(block, infos, http.historyCoverage());
+            return new Parsed(parsed, rows(parsed), null);
         } catch (RuntimeException e) {
-            return new Side(null, null, null, null, e, System.nanoTime() - t0);
+            return new Parsed(null, null, e);
         }
     }
 
     /**
-     * 解析、映射成要写的行（不连库），拼成一段文本。这一步出错（比如 2019 年以前的 TRC10 用名字不用编号）时，
-     * 返回报错文字：两边报一样的错也算一致，JSON 和数据模型照样比。
+     * 映射成要写的行（不连库），拼成一段文本。这一步出错（比如 2019 年以前的 TRC10 用名字不用编号）时照样抛出，
+     * 算作「解析失败」：两边报一样的错算一致，但不算证明。
      */
     private String rows(BlockWithReceipts parsed) {
-        try {
-            BlockExtraction e = extractor.extract(parsed);
-            RowMapper.Rows rows = RowMapper.map(List.of(e), SOURCE_PLACEHOLDER);
-            return rows.detail() + " blocks=" + rows.blocks();
-        } catch (RuntimeException e) {
-            return "解析或映射失败: " + e.getClass().getSimpleName() + ": " + e.getMessage();
-        }
+        BlockExtraction e = extractor.extract(parsed);
+        RowMapper.Rows rows = RowMapper.map(List.of(e), SOURCE_PLACEHOLDER);
+        return rows.detail() + " blocks=" + rows.blocks();
     }
 
     /** HTTP 有、gRPC 不复刻的字段：CreateSmartContract 交易上的 contract_address。 */
@@ -271,25 +324,30 @@ public final class CompareSourcesCommand {
         }
     }
 
-    /** @return null = 一致；否则是第一处差异的说明 */
-    static String compare(Side h, Side g) {
+    /** @return null = 原文一致；否则是第一处差异的说明 */
+    private static String compareText(Raw h, Raw g) {
+        if (!h.blockText().equals(g.blockText())) {
+            return "块 JSON 不同：" + firstDifference(h.blockText(), g.blockText());
+        }
+        if (!h.infosText().equals(g.infosText())) {
+            return "回执 JSON 不同：" + firstDifference(h.infosText(), g.infosText());
+        }
+        return null;
+    }
+
+    /** 原文一致之后：两边解析的结果（或报错）和要写的行。@return null = 一致 */
+    private static String compareParsed(Parsed h, Parsed g) {
         if (h.error() != null || g.error() != null) {
             if (h.error() != null && g.error() != null
                     && h.error().getClass() == g.error().getClass()
                     && String.valueOf(h.error().getMessage()).equals(String.valueOf(g.error().getMessage()))) {
                 return null;
             }
-            return "HTTP " + (h.error() == null ? "成功" : "失败（" + oneLine(h.error()) + "）")
+            return "原文一致，解析却不一样：HTTP " + (h.error() == null ? "成功" : "失败（" + oneLine(h.error()) + "）")
                     + "，gRPC " + (g.error() == null ? "成功" : "失败（" + oneLine(g.error()) + "）");
         }
-        if (!h.blockJson().equals(g.blockJson())) {
-            return "块 JSON 不同：" + firstDifference(h.blockJson(), g.blockJson());
-        }
-        if (!h.infosJson().equals(g.infosJson())) {
-            return "回执 JSON 不同：" + firstDifference(h.infosJson(), g.infosJson());
-        }
-        if (!h.parsed().equals(g.parsed())) {
-            return "JSON 相同、解析结果却不同（不应该发生，解析器是同一个）";
+        if (!h.value().equals(g.value())) {
+            return "原文相同、解析结果却不同（解析器是同一个，可能是 JSON 树里数字节点的类型不同）";
         }
         if (!h.rows().equals(g.rows())) {
             return "解析结果相同、写库的行却不同（不应该发生）：HTTP " + clip(h.rows()) + "，gRPC " + clip(g.rows());
