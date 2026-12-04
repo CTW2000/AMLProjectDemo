@@ -1,14 +1,11 @@
-# 每天备份一次 ClickHouse 的 tron 库（由 aml-backup.timer 触发）。手动跑：systemctl --user start aml-backup
+# 每天给 ClickHouse 的 tron 库拍一份快照（由 aml-backup.timer 触发）。手动跑：systemctl --user start aml-backup
 [Unit]
-Description=Back up the AML ClickHouse database (account aml)
+Description=Snapshot the AML ClickHouse database (account aml)
 After=aml-clickhouse.service
 
 [Service]
 Type=oneshot
 ExecStart=/bin/bash %h/deploy/04-backup.sh
-# 不管成功、失败还是被强杀，都再收一次尾：恢复合并、把备份前停掉的 sync 启动回来
-ExecStopPost=/bin/bash %h/deploy/04-backup.sh --finish
-# 超过 12 小时还没做完就停掉（收尾照样会做），免得 sync 一直停着
-TimeoutStartSec=12h
+TimeoutStartSec=2h
 Nice=10
 IOSchedulingClass=idle
