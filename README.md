@@ -60,6 +60,17 @@ java -jar target/tron-collector.jar sync                              # 正式�
 java -jar target/tron-collector.jar sync --backfill-from 88000000     # 同时往回补到这个块
 ```
 
+按地址查 USDT 余额：只用库里的流水（转入 − 转出 − 被 Tether 销毁的黑名单资金，加上创建者的初始发行），
+从 USDT 上线的块 8,418,292 到要查的块缺一个就拒绝，不给猜出来的数。只读，可以和 sync 同时跑。
+
+```bash
+java -jar target/tron-collector.jar balance --address T…                                   # 库里最新的块
+java -jar target/tron-collector.jar balance --address T… --at 2026-12-01T08:00:00+08:00    # 某一刻（要带时区）
+java -jar target/tron-collector.jar balance --address T… --block 88,460,767                # 某个块执行完之后
+java -jar target/tron-collector.jar balance --address T… --from 2026-11-01 --to 2026-11-30 # 每天收盘（UTC）
+java -jar target/tron-collector.jar balance --check-destroyed      # 对账：每次销毁的金额 = 算出的销毁前余额
+```
+
 连 ClickHouse 的测试默认跳过（会打印一段提示）；写入纪律只有它们在测，改了 store 包就要设置环境变量跑一次
 （每个测试用随机库名，测完删掉）：
 `CLICKHOUSE_URL=http://localhost:8123 CLICKHOUSE_PASSWORD=<密码> mvn test`

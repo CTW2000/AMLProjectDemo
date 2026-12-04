@@ -9,6 +9,8 @@ import com.amlproject.tron.node.NodeClientFactory;
 import com.amlproject.tron.node.TronNodeClient;
 import com.amlproject.tron.probe.CoverageCommand;
 import com.amlproject.tron.probe.ProbeCommand;
+import com.amlproject.tron.address.TronAddress;
+import com.amlproject.tron.store.BalanceCommand;
 import com.amlproject.tron.store.ClickHouseClient;
 import com.amlproject.tron.store.ClickHouseException;
 import com.amlproject.tron.store.ClickHouseWriter;
@@ -17,6 +19,7 @@ import com.amlproject.tron.store.IngestCommand;
 import com.amlproject.tron.store.RollupCommand;
 import com.amlproject.tron.store.Schema;
 import com.amlproject.tron.store.StoreConfig;
+import com.amlproject.tron.store.TokenBalances;
 import com.amlproject.tron.store.WriterLock;
 import com.amlproject.tron.sync.SyncCommand;
 import picocli.CommandLine;
@@ -34,7 +37,10 @@ import java.io.PrintStream;
 import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
 import java.util.concurrent.Callable;
 
 /**
@@ -52,6 +58,7 @@ import java.util.concurrent.Callable;
  *   java -jar target/tron-collector.jar ingest --count 20     取最新 20 个固化块，解析后写进 ClickHouse
  *   java -jar target/tron-collector.jar rollup                重算已写全的天的日汇总
  *   java -jar target/tron-collector.jar sync                  持续跟新块写库，空闲时按额度回填（阶段 3）
+ *   java -jar target/tron-collector.jar balance --address T…  按地址查 USDT 余额（只用库里的流水，数据不全就拒绝）
  * </pre>
  *
  * <p>退出码：0 成功；1 运行失败（连不上、数据不对、写文件失败）；2 参数或配置错误。
@@ -62,7 +69,7 @@ import java.util.concurrent.Callable;
         description = "AML 第一层：从 TRON 节点取块，解析后写进 ClickHouse",
         synopsisSubcommandLabel = "<命令>",
         subcommands = {App.Probe.class, App.Parse.class, App.Capture.class, App.Coverage.class, App.SchemaCommand.class,
-                App.Ingest.class, App.Rollup.class, App.Sync.class, CommandLine.HelpCommand.class},
+                App.Ingest.class, App.Rollup.class, App.Sync.class, App.Balance.class, CommandLine.HelpCommand.class},
         footer = {"", "每个命令的参数: java -jar target/tron-collector.jar <命令> --help",
                 "配置: 默认值在 src/main/resources/application.properties；",
                 "      Key、密码写在 config/local.properties（照着 .example 复制一份）"})
@@ -159,6 +166,19 @@ public final class App implements Runnable {
                 throw new CommandLine.TypeConversionException("块号不能为负数: " + value);
             }
             return n;
+        }
+    }
+
+    /** 时刻：必须带时区，如 2026-12-01T00:00:00Z 或 2026-12-01T08:00:00+08:00（同一时刻）。不带时区的时间有歧义，不收。 */
+    static final class TimePoint implements CommandLine.ITypeConverter<Instant> {
+        @Override
+        public Instant convert(String value) {
+            try {
+                return OffsetDateTime.parse(value).toInstant();
+            } catch (DateTimeParseException e) {
+                throw new CommandLine.TypeConversionException("'" + value
+                        + "' 不是带时区的时间，要写成 2026-12-01T00:00:00Z 或 2026-12-01T08:00:00+08:00");
+            }
         }
     }
 
@@ -433,6 +453,62 @@ public final class App implements Runnable {
         @Override
         public Integer call() throws IOException {
             return SyncCommand.run(options(), out());
+        }
+    }
+
+    @Command(name = "balance", sortOptions = false,
+            description = {"按地址查 USDT 余额：只用库里的流水，从 USDT 上线起缺一个块就拒绝",
+                    "不给 --at/--block/--from 时查库里最新的块；--check-destroyed 做销毁对账",
+                    "只读，可以和 sync 同时跑"})
+    static final class Balance extends Base {
+        @Option(names = "--address", paramLabel = "<addr>", description = "地址（T 开头）")
+        String address;
+
+        @Option(names = "--token", paramLabel = "<symbol>", defaultValue = "USDT",
+                description = "代币（默认 ${DEFAULT-VALUE}；目前只支持 USDT）")
+        String token;
+
+        @Option(names = "--at", paramLabel = "<time>", converter = TimePoint.class,
+                description = "这一刻的余额，如 2026-12-01T00:00:00Z")
+        Instant at;
+
+        @Option(names = "--block", paramLabel = "<block>", converter = BlockNumber.class,
+                description = "这个块执行完之后的余额")
+        Long block;
+
+        @Option(names = "--from", paramLabel = "<date>", description = "每天收盘余额：从这天起（UTC）")
+        LocalDate from;
+
+        @Option(names = "--to", paramLabel = "<date>", description = "每天收盘余额：到这天（UTC，含）")
+        LocalDate to;
+
+        @Option(names = "--check-destroyed", description = "销毁对账：每条黑名单销毁的金额要等于算出的余额")
+        boolean checkDestroyed;
+
+        BalanceCommand.Options options() {
+            // 每种代币上线前要先过对账（文档「USDT 余额历史」第 4 步），所以先只开 USDT
+            require("USDT".equalsIgnoreCase(token), "目前只支持 USDT：别的代币要先逐个核实哪些余额变动不发 Transfer");
+            require(address == null || TronAddress.isValidBase58(address), "--address 不是合法的 TRON 地址: " + address);
+            int modes = (at != null ? 1 : 0) + (block != null ? 1 : 0) + (from != null || to != null ? 1 : 0);
+            if (checkDestroyed) {
+                require(modes == 0, "--check-destroyed 不能和 --at、--block、--from、--to 一起用");
+            } else {
+                require(address != null, "要给 --address（或者用 --check-destroyed 做销毁对账）");
+                require(modes <= 1, "--at、--block、--from/--to 只能用一种");
+                require((from == null) == (to == null), "--from 和 --to 要一起给");
+                require(from == null || !from.isAfter(to), "--from 不能晚于 --to");
+            }
+            return new BalanceCommand.Options(address, at, block, from, to, checkDestroyed);
+        }
+
+        @Override
+        public Integer call() {
+            BalanceCommand.Options o = options();
+            AppConfig config = loadConfig();
+            try (ClickHouseClient ch = new ClickHouseClient(StoreConfig.clickHouse(config))) {
+                out().println("ClickHouse: " + ch.describe());
+                return new BalanceCommand(new TokenBalances(ch, TokenBalances.USDT), out()).run(o) ? 0 : 1;
+            }
         }
     }
 }
