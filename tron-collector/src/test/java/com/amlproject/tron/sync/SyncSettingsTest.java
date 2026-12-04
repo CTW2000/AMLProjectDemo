@@ -2,7 +2,9 @@ package com.amlproject.tron.sync;
 
 import com.amlproject.tron.config.AppConfig;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Map;
@@ -42,10 +44,22 @@ class SyncSettingsTest {
     void rejectsBatchesTheNodeCannotServe() {
         SyncSettings base = SyncSettings.from(AppConfig.load(Path.of("does-not-exist"), Map.of()));
         assertThrows(IllegalArgumentException.class, () -> new SyncSettings(base.pollInterval(), 101,
-                base.maxCatchUpBlocks(), false, -1, 20, 100_000, 0, base.backfillRetryPause(), -1,
+                base.maxCatchUpBlocks(), false, -1, 20, 100_000, 0, base.backfillRetryPause(), base.backfillMaxNodeLag(), -1,
                 base.canaryInterval(), 0, 10, base.storeBackoff(), base.statusInterval(), base.rollupInterval()));
         assertThrows(IllegalArgumentException.class, () -> new SyncSettings(Duration.ZERO, 100,
-                base.maxCatchUpBlocks(), false, -1, 20, 100_000, 0, base.backfillRetryPause(), -1,
+                base.maxCatchUpBlocks(), false, -1, 20, 100_000, 0, base.backfillRetryPause(), base.backfillMaxNodeLag(), -1,
+                base.canaryInterval(), 0, 10, base.storeBackoff(), base.statusInterval(), base.rollupInterval()));
+    }
+
+    @Test
+    void backfillPausesWhenTheNodeIsTenMinutesBehindByDefaultAndZeroTurnsItOff(@TempDir Path dir) throws Exception {
+        SyncSettings base = SyncSettings.from(AppConfig.load(Path.of("does-not-exist"), Map.of()));
+        assertEquals(Duration.ofMinutes(10), base.backfillMaxNodeLag());
+        Path local = Files.writeString(dir.resolve("local.properties"), "sync.backfill.max-node-lag-ms=0\n");
+        SyncSettings off = SyncSettings.from(AppConfig.load(local, Map.of()));
+        assertEquals(Duration.ZERO, off.backfillMaxNodeLag(), "0 = 不检查，要能配");
+        assertThrows(IllegalArgumentException.class, () -> new SyncSettings(base.pollInterval(), 20,
+                base.maxCatchUpBlocks(), false, -1, 20, 100_000, 0, base.backfillRetryPause(), Duration.ofMillis(-1), -1,
                 base.canaryInterval(), 0, 10, base.storeBackoff(), base.statusInterval(), base.rollupInterval()));
     }
 }

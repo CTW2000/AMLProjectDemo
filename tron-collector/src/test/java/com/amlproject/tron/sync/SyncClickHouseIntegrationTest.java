@@ -71,7 +71,7 @@ class SyncClickHouseIntegrationTest {
     /** @param backfillFrom 回填往下补到哪个块 */
     private static SyncSettings settings(long backfillFrom) {
         return new SyncSettings(Duration.ofSeconds(3), 20, 28_800, true, backfillFrom, 50, 1_000, 0,
-                Duration.ofMinutes(5), -1, Duration.ofHours(1), 200, 3, Duration.ofSeconds(5),
+                Duration.ofMinutes(5), Duration.ofMinutes(10), -1, Duration.ofHours(1), 200, 3, Duration.ofSeconds(5),
                 Duration.ofMinutes(1), Duration.ofMinutes(10));
     }
 
