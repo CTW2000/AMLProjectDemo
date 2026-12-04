@@ -28,6 +28,7 @@
         <flyway.version>13.12.2</flyway.version>
         <!-- Flyway 的 ClickHouse 插件由社区维护，版本号自成一套；10.26.3 是对着 Flyway 13.12.2 编译的 -->
         <flyway-clickhouse.version>10.26.3</flyway-clickhouse.version>
+        <picocli.version>4.7.7</picocli.version>
     </properties>
 
     <dependencies>
@@ -36,6 +37,13 @@
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
             <version>${jackson.version}</version>
+        </dependency>
+
+        <!-- 命令行参数解析：按注解解析子命令和参数、换算数字、生成帮助（App 里关掉了 @文件 展开） -->
+        <dependency>
+            <groupId>info.picocli</groupId>
+            <artifactId>picocli</artifactId>
+            <version>${picocli.version}</version>
         </dependency>
 
         <!-- ClickHouse 官方 Java 客户端（HTTP 接口）。默认设置里有几项不合我们的写入规矩，在 ClickHouseClient 里改掉了 -->

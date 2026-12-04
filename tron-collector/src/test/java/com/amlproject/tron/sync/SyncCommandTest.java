@@ -8,47 +8,21 @@ import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class SyncCommandTest {
 
     private static final SyncSettings DEFAULTS =
             SyncSettings.from(AppConfig.load(Path.of("does-not-exist"), Map.of()));
 
-    @Test
-    void parsesOptions() {
-        SyncCommand.Options o = SyncCommand.parse(new String[]{"sync", "--dry-run", "--backfill-from", "88,000,000",
-                "--max-minutes", "3"});
-        assertTrue(o.dryRun());
-        assertEquals(88_000_000, o.backfillFrom());
-        assertEquals(3L, o.maxMinutes());
-
-        SyncCommand.Options plain = SyncCommand.parse(new String[]{"sync"});
-        assertFalse(plain.dryRun());
-        assertNull(plain.maxMinutes());
-    }
+    // 命令行参数怎么解析，在 AppCliTest 里测；这里只测解析出的选项怎么覆盖配置
 
     @Test
     void commandLineOverridesTheConfiguredBackfill() {
         SyncSettings configured = DEFAULTS.withBackfill(true, 1_000);
-        assertFalse(SyncCommand.apply(configured, SyncCommand.parse(new String[]{"sync", "--no-backfill"})).backfill());
-        assertEquals(5, SyncCommand.apply(configured,
-                SyncCommand.parse(new String[]{"sync", "--backfill-from", "5"})).backfillFromBlock());
-        assertEquals(1_000, SyncCommand.apply(configured, SyncCommand.parse(new String[]{"sync"})).backfillFromBlock(),
+        assertFalse(SyncCommand.apply(configured, new SyncCommand.Options(false, -1, true, null)).backfill());
+        assertEquals(5, SyncCommand.apply(configured, new SyncCommand.Options(false, 5, false, null)).backfillFromBlock());
+        assertEquals(1_000, SyncCommand.apply(configured, new SyncCommand.Options(false, -1, false, null)).backfillFromBlock(),
                 "没给参数就用配置");
-    }
-
-    @Test
-    void rejectsConflictingOrBadOptions() {
-        assertThrows(IllegalArgumentException.class,
-                () -> SyncCommand.parse(new String[]{"sync", "--no-backfill", "--backfill-from", "5"}));
-        assertThrows(IllegalArgumentException.class,
-                () -> SyncCommand.parse(new String[]{"sync", "--backfill-last", "5"}), "相对窗口已删掉，只能给绝对块号");
-        assertThrows(IllegalArgumentException.class, () -> SyncCommand.parse(new String[]{"sync", "--max-minutes", "0"}));
-        assertThrows(IllegalArgumentException.class, () -> SyncCommand.parse(new String[]{"sync", "--backfill-from"}));
-        assertThrows(IllegalArgumentException.class, () -> SyncCommand.parse(new String[]{"sync", "--fast"}));
     }
 
     @Test

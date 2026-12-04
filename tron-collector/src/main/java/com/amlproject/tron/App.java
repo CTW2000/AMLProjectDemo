@@ -10,6 +10,7 @@ import com.amlproject.tron.node.TronNodeClient;
 import com.amlproject.tron.probe.CoverageCommand;
 import com.amlproject.tron.probe.ProbeCommand;
 import com.amlproject.tron.store.ClickHouseClient;
+import com.amlproject.tron.store.ClickHouseException;
 import com.amlproject.tron.store.ClickHouseWriter;
 import com.amlproject.tron.store.DailyRollup;
 import com.amlproject.tron.store.IngestCommand;
@@ -18,343 +19,420 @@ import com.amlproject.tron.store.Schema;
 import com.amlproject.tron.store.StoreConfig;
 import com.amlproject.tron.store.WriterLock;
 import com.amlproject.tron.sync.SyncCommand;
+import picocli.CommandLine;
+import picocli.CommandLine.Command;
+import picocli.CommandLine.Mixin;
+import picocli.CommandLine.Model.CommandSpec;
+import picocli.CommandLine.Option;
+import picocli.CommandLine.ParameterException;
+import picocli.CommandLine.ParentCommand;
+import picocli.CommandLine.Spec;
 
+import java.io.IOException;
+import java.io.OutputStreamWriter;
 import java.io.PrintStream;
+import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.time.LocalDate;
+import java.util.concurrent.Callable;
 
 /**
- * 命令行入口。
+ * 命令行入口。参数解析交给 picocli：子命令和参数用注解声明，数字换算、拼错的参数名、重复给的参数由它检查，
+ * 帮助也由它按注解生成，所以加参数只改注解，不用再同步一份手写的帮助。
  *
  * <pre>
- *   java -jar target/tron-collector.jar probe                  体检：连节点、取最新固化块和回执
- *   java -jar target/tron-collector.jar probe --block 78000000 体检指定的块
- *   java -jar target/tron-collector.jar probe --scan 20        检查内部交易时扫描 20 个块（默认 10）
- *   java -jar target/tron-collector.jar parse                  解析最新固化块，打印转账统计和样例
+ *   java -jar target/tron-collector.jar                       列出所有命令
+ *   java -jar target/tron-collector.jar &lt;命令&gt; --help         这个命令的参数
+ *   java -jar target/tron-collector.jar probe                 体检：连节点、取最新固化块和回执
  *   java -jar target/tron-collector.jar parse --block N --count 5 --show 3
- *   java -jar target/tron-collector.jar capture --scan 20      抓真实交易样例 + Tronscan 对照数据，存进测试目录
- *   java -jar target/tron-collector.jar coverage               实测数据源的回执、内部交易从哪个块开始有
- *   java -jar target/tron-collector.jar schema                 在 ClickHouse 里建库，把表结构迁移到最新版本
- *   java -jar target/tron-collector.jar ingest --count 20      取最新 20 个固化块，解析后写进 ClickHouse
- *   java -jar target/tron-collector.jar rollup                 重算已写全的天的日汇总
- *   java -jar target/tron-collector.jar sync                   持续跟新块写库，空闲时按额度回填（阶段 3）
+ *   java -jar target/tron-collector.jar capture --scan 20     抓真实交易样例 + Tronscan 对照数据，存进测试目录
+ *   java -jar target/tron-collector.jar coverage              实测数据源的回执、内部交易从哪个块开始有
+ *   java -jar target/tron-collector.jar schema                在 ClickHouse 里建库，把表结构迁移到最新版本
+ *   java -jar target/tron-collector.jar ingest --count 20     取最新 20 个固化块，解析后写进 ClickHouse
+ *   java -jar target/tron-collector.jar rollup                重算已写全的天的日汇总
+ *   java -jar target/tron-collector.jar sync                  持续跟新块写库，空闲时按额度回填（阶段 3）
  * </pre>
+ *
+ * <p>退出码：0 成功；1 运行失败（连不上、数据不对、写文件失败）；2 参数或配置错误。
+ * 取值范围这类规矩在各命令 call() 的开头检查，在读配置、连节点之前；不合规矩时抛 {@link ParameterException}，
+ * 和 picocli 自己查出的参数错误一样：打印错误和用法，退出码 2。
  */
-public final class App {
+@Command(name = "tron-collector",
+        description = "AML 第一层：从 TRON 节点取块，解析后写进 ClickHouse",
+        synopsisSubcommandLabel = "<命令>",
+        subcommands = {App.Probe.class, App.Parse.class, App.Capture.class, App.Coverage.class, App.SchemaCommand.class,
+                App.Ingest.class, App.Rollup.class, App.Sync.class, CommandLine.HelpCommand.class},
+        footer = {"", "每个命令的参数: java -jar target/tron-collector.jar <命令> --help",
+                "配置: 默认值在 src/main/resources/application.properties；",
+                "      Key、密码写在 config/local.properties（照着 .example 复制一份）"})
+public final class App implements Runnable {
 
-    private App() {
+    private final PrintStream out;
+
+    @Spec
+    CommandSpec spec;
+
+    @Mixin
+    HelpOption help;
+
+    private App(PrintStream out) {
+        this.out = out;
     }
 
     public static void main(String[] args) {
-        PrintStream out = new PrintStream(System.out, true, StandardCharsets.UTF_8);
-        if (args.length == 0 || "help".equals(args[0]) || "--help".equals(args[0])) {
-            printUsage(out);
-            return;
-        }
-        try {
-            int code = switch (args[0]) {
-                case "probe" -> runProbe(args, out);
-                case "parse" -> runParse(args, out);
-                case "capture" -> runCapture(args, out);
-                case "coverage" -> runCoverage(args, out);
-                case "schema" -> runSchema(args, out);
-                case "ingest" -> runIngest(args, out);
-                case "rollup" -> runRollup(args, out);
-                case "sync" -> SyncCommand.run(args, out);
-                default -> {
-                    out.println("未知命令: " + args[0]);
-                    printUsage(out);
-                    yield 2;
-                }
-            };
-            System.exit(code);
-        } catch (com.amlproject.tron.store.ClickHouseException e) {
-            out.println("错误: " + e.getMessage());
-            System.exit(1);
-        } catch (IllegalArgumentException | IllegalStateException e) {
-            out.println("错误: " + e.getMessage());
-            System.exit(2);
-        } catch (java.io.IOException e) {
-            out.println("错误: 写文件或访问网络失败: " + e);
-            System.exit(1);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            System.exit(1);
-        }
+        System.exit(execute(args, new PrintStream(System.out, true, StandardCharsets.UTF_8),
+                new PrintStream(System.err, true, StandardCharsets.UTF_8)));
     }
 
-    private static int runParse(String[] args, PrintStream out) {
-        Long block = null;
-        int count = 1;
-        int show = 3;
-        for (int i = 1; i < args.length; i++) {
-            switch (args[i]) {
-                case "--block" -> block = parseLong(args, ++i, "--block");
-                case "--count" -> count = (int) parseLong(args, ++i, "--count");
-                case "--show" -> show = (int) parseLong(args, ++i, "--show");
-                default -> throw new IllegalArgumentException("parse 不认识的参数: " + args[i]);
-            }
-        }
-        if (count < 1 || count > 100) {
-            throw new IllegalArgumentException("--count 取值 1–100（每个块要 2 次请求）");
-        }
-        AppConfig config = AppConfig.load();
-        out.println("配置: " + config.localFileStatus());
-        try (TronNodeClient client = NodeClientFactory.create(config)) {
-            return new ParseCommand(client, out).run(block, count, show) ? 0 : 1;
-        }
+    /** 解析参数、执行命令，返回退出码。命令的输出写到 out；参数错误和运行出错的「错误: …」写到 err。 */
+    static int execute(String[] args, PrintStream out, PrintStream err) {
+        return commandLine(out, err).execute(args);
     }
 
-    private static int runCapture(String[] args, PrintStream out) throws java.io.IOException, InterruptedException {
-        Long block = null;
-        int scan = 20;
-        boolean withTronscan = true;
-        boolean all = false;
-        int perKind = 1;
-        java.nio.file.Path dir = java.nio.file.Path.of("src", "test", "resources", "fixtures", "real");
-        for (int i = 1; i < args.length; i++) {
-            switch (args[i]) {
-                case "--block" -> block = parseLong(args, ++i, "--block");
-                case "--scan" -> scan = (int) parseLong(args, ++i, "--scan");
-                case "--out" -> {
-                    if (++i >= args.length) {
-                        throw new IllegalArgumentException("--out 后面要跟一个目录");
-                    }
-                    dir = java.nio.file.Path.of(args[i]);
-                }
-                case "--no-tronscan" -> withTronscan = false;
-                case "--all" -> all = true;
-                case "--per-kind" -> perKind = (int) parseLong(args, ++i, "--per-kind");
-                default -> throw new IllegalArgumentException("capture 不认识的参数: " + args[i]);
-            }
-        }
-        if (scan < 1 || scan > 200) {
-            throw new IllegalArgumentException("--scan 取值 1–200（每个块要 2 次请求）");
-        }
-        if (perKind < 1 || perKind > 10) {
-            throw new IllegalArgumentException("--per-kind 取值 1–10");
-        }
-        AppConfig config = AppConfig.load();
-        out.println("配置: " + config.localFileStatus());
-        try (TronNodeClient client = NodeClientFactory.create(config)) {
-            if (!(client instanceof HttpTronNodeClient http)) {
-                throw new IllegalStateException("capture 只支持 HTTP 节点（node.type=http）");
-            }
-            TronscanClient tronscan = withTronscan
-                    ? new TronscanClient(config.getString("tronscan.base-url"),
-                            config.getOptionalString("tronscan.api-key"))
-                    : null;
-            try {
-                return new CaptureCommand(http, tronscan, out, dir).run(block, scan, all, perKind) ? 0 : 1;
-            } finally {
-                if (tronscan != null) {
-                    tronscan.close();
-                }
-            }
-        }
+    static CommandLine commandLine(PrintStream out, PrintStream err) {
+        CommandLine cl = new CommandLine(new App(out));
+        cl.setOut(new PrintWriter(new OutputStreamWriter(out, StandardCharsets.UTF_8), true));
+        cl.setErr(new PrintWriter(new OutputStreamWriter(err, StandardCharsets.UTF_8), true));
+        // picocli 默认把 @文件名 展开成文件里写的参数。我们用不到，关掉：免得一个以 @ 开头的值被当成文件去读
+        cl.setExpandAtFiles(false);
+        cl.setExecutionExceptionHandler((e, c, parsed) -> exitCode(e, err));
+        cl.getSubcommands().get("help").getCommandSpec().usageMessage()
+                .header("显示某个命令的用法，如 help sync");   // 命令列表里显示的是 header，没有才用 description
+        cl.setUsageHelpLongOptionsMaxWidth(24);              // --backfill-from=<block> 这样的长参数和说明排在一行
+        return cl;
     }
 
-    private static int runProbe(String[] args, PrintStream out) {
-        Long block = null;
-        int scan = 10;
-        for (int i = 1; i < args.length; i++) {
-            switch (args[i]) {
-                case "--block" -> block = parseLong(args, ++i, "--block");
-                case "--scan" -> scan = (int) parseLong(args, ++i, "--scan");
-                default -> throw new IllegalArgumentException("probe 不认识的参数: " + args[i]);
-            }
-        }
-        if (scan < 1 || scan > 200) {
-            throw new IllegalArgumentException("--scan 取值 1–200（每个块要 1 次请求）");
-        }
-        AppConfig config = AppConfig.load();
-        out.println("配置: " + config.localFileStatus());
-        if (config.getOptionalString("node.http.api-key") == null
-                && config.getString("node.http.solidity-node-url").contains("trongrid.io")) {
-            out.println("⚠ 没有配置 API Key。TronGrid 对匿名请求严格限流（实测：取回执的请求全部返回 429），");
-            out.println("  体检会很慢且第 3、5 项基本会失败。请先在 config/local.properties 的 node.http.api-key= 后面填上 Key。");
-        }
-        try (TronNodeClient client = NodeClientFactory.create(config)) {
-            boolean ok = new ProbeCommand(client, out).run(block, scan);
-            return ok ? 0 : 1;
-        }
-    }
-
-    private static int runCoverage(String[] args, PrintStream out) {
-        long from = 0;
-        Long to = null;
-        int points = 20;
-        for (int i = 1; i < args.length; i++) {
-            switch (args[i]) {
-                case "--from" -> from = parseLong(args, ++i, "--from");
-                case "--to" -> to = parseLong(args, ++i, "--to");
-                case "--points" -> points = (int) parseLong(args, ++i, "--points");
-                default -> throw new IllegalArgumentException("coverage 不认识的参数: " + args[i]);
-            }
-        }
-        if (points < 2 || points > 100) {
-            throw new IllegalArgumentException("--points 取值 2–100");
-        }
-        if (to != null && to <= from) {
-            throw new IllegalArgumentException("--to 要大于 --from");
-        }
-        AppConfig config = AppConfig.load();
-        out.println("配置: " + config.localFileStatus());
-        try (TronNodeClient client = NodeClientFactory.create(config)) {
-            return new CoverageCommand(client, out).run(from, to, points) ? 0 : 1;
-        }
-    }
-
-    private static int runSchema(String[] args, PrintStream out) throws java.io.IOException {
-        boolean repair = args.length == 2 && "--repair".equals(args[1]);
-        if (args.length > 1 && !repair) {
-            throw new IllegalArgumentException("schema 只认 --repair 一个参数");
-        }
-        AppConfig config = AppConfig.load();
-        out.println("配置: " + config.localFileStatus());
-        try (ClickHouseClient ch = new ClickHouseClient(StoreConfig.clickHouse(config))) {
-            out.println("ClickHouse: " + ch.describe());
-            // Flyway 在 ClickHouse 上没有锁：拿写入锁，sync、ingest 在跑时不改表，两个 schema 也不会同时迁移
-            try (WriterLock lock = WriterLock.acquire(WriterLock.defaultDir(), ch.database())) {
-                if (repair) {
-                    int n = Schema.repair(ch);
-                    out.println("✓ 去掉了 " + n + " 条失败的迁移记录。再运行 schema，会重新执行这些版本");
-                    return 0;
-                }
-                int n = Schema.apply(ch);
-                out.println(n == 0 ? "✓ 表结构已是最新，没有要执行的版本" : "✓ 执行了 " + n + " 个表结构版本");
-                return 0;
-            }
-        }
-    }
-
-    private static int runIngest(String[] args, PrintStream out) throws InterruptedException, java.io.IOException {
-        Long block = null;
-        int count = 1;
-        int batch = 20;
-        boolean reingest = false;
-        for (int i = 1; i < args.length; i++) {
-            switch (args[i]) {
-                case "--block" -> block = parseLong(args, ++i, "--block");
-                case "--count" -> count = (int) parseLong(args, ++i, "--count");
-                case "--batch" -> batch = (int) parseLong(args, ++i, "--batch");
-                case "--reingest" -> reingest = true;
-                default -> throw new IllegalArgumentException("ingest 不认识的参数: " + args[i]);
-            }
-        }
-        if (count < 1 || count > 10_000) {
-            throw new IllegalArgumentException("--count 取值 1–10000（每个块要 2 次请求）");
-        }
-        if (batch < 1 || batch > 100) {
-            throw new IllegalArgumentException("--batch 取值 1–100");
-        }
-        AppConfig config = AppConfig.load();
-        out.println("配置: " + config.localFileStatus());
-        try (ClickHouseClient ch = new ClickHouseClient(StoreConfig.clickHouse(config));
-             TronNodeClient client = NodeClientFactory.create(config)) {
-            out.println("ClickHouse: " + ch.describe());
-            if (!Schema.exists(ch)) {
-                out.println("✗ 库 " + ch.database() + " 里还没有表，请先运行 schema 命令");
+    /**
+     * 命令运行中抛出的异常 → 退出码，并打印一行「错误: …」。参数错误不经过这里。
+     * 不认识的异常（多半是程序的 bug）原样抛出：picocli 打印调用栈，退出码 1。
+     */
+    static int exitCode(Exception e, PrintStream err) throws Exception {
+        switch (e) {
+            case ClickHouseException ch -> {
+                err.println("错误: " + ch.getMessage());
                 return 1;
             }
-            ClickHouseWriter writer = new ClickHouseWriter(ch, StoreConfig.sourceName(config));
-            try (WriterLock lock = WriterLock.acquire(WriterLock.defaultDir(), ch.database())) {
-                return new IngestCommand(client, writer, out).run(block, count, batch, reingest) ? 0 : 1;
+            case IllegalArgumentException bad -> {
+                err.println("错误: " + bad.getMessage());
+                return 2;
+            }
+            case IllegalStateException bad -> {
+                err.println("错误: " + bad.getMessage());
+                return 2;
+            }
+            case IOException io -> {
+                err.println("错误: 写文件或访问网络失败: " + io);
+                return 1;
+            }
+            case InterruptedException interrupted -> {
+                Thread.currentThread().interrupt();
+                return 1;
+            }
+            default -> throw e;
+        }
+    }
+
+    /** 不带命令：列出所有命令。 */
+    @Override
+    public void run() {
+        spec.commandLine().usage(spec.commandLine().getOut());
+    }
+
+    /** 每个命令都有的 -h / --help。 */
+    static final class HelpOption {
+        @Option(names = {"-h", "--help"}, usageHelp = true, description = "显示这个命令的用法")
+        boolean help;
+    }
+
+    /** 块号：可以写成 88000000、88_000_000 或 88,000,000；不能为负。 */
+    static final class BlockNumber implements CommandLine.ITypeConverter<Long> {
+        @Override
+        public Long convert(String value) {
+            long n;
+            try {
+                n = Long.parseLong(value.replace("_", "").replace(",", ""));
+            } catch (NumberFormatException e) {
+                throw new CommandLine.TypeConversionException("'" + value + "' 不是块号");
+            }
+            if (n < 0) {
+                throw new CommandLine.TypeConversionException("块号不能为负数: " + value);
+            }
+            return n;
+        }
+    }
+
+    /** 各命令共用：输出、参数检查、读配置。 */
+    abstract static class Base implements Callable<Integer> {
+        @ParentCommand
+        App app;
+
+        @Spec
+        CommandSpec spec;
+
+        @Mixin
+        HelpOption help;
+
+        PrintStream out() {
+            return app.out;
+        }
+
+        /** 参数不合规矩：和 picocli 查出的参数错误一样处理（打印错误和用法，退出码 2）。 */
+        void require(boolean ok, String message) {
+            if (!ok) {
+                throw new ParameterException(spec.commandLine(), message);
+            }
+        }
+
+        AppConfig loadConfig() {
+            AppConfig config = AppConfig.load();
+            out().println("配置: " + config.localFileStatus());
+            return config;
+        }
+    }
+
+    @Command(name = "probe", sortOptions = false,
+            description = "体检：连节点，取最新固化块、回执，检查批量接口和内部交易")
+    static final class Probe extends Base {
+        @Option(names = "--block", paramLabel = "<block>", converter = BlockNumber.class,
+                description = "指定要检查的块（默认最新固化块）")
+        Long block;
+
+        @Option(names = "--scan", paramLabel = "<n>", defaultValue = "10",
+                description = "检查内部交易时扫描多少个块（默认 ${DEFAULT-VALUE}，最多 200，每个块 1 次请求）")
+        int scan;
+
+        @Override
+        public Integer call() {
+            require(scan >= 1 && scan <= 200, "--scan 取值 1–200（每个块要 1 次请求）");
+            AppConfig config = loadConfig();
+            if (config.getOptionalString("node.http.api-key") == null
+                    && config.getString("node.http.solidity-node-url").contains("trongrid.io")) {
+                out().println("⚠ 没有配置 API Key。TronGrid 对匿名请求严格限流（实测：取回执的请求全部返回 429），");
+                out().println("  体检会很慢且第 3、5 项基本会失败。请先在 config/local.properties 的 node.http.api-key= 后面填上 Key。");
+            }
+            try (TronNodeClient client = NodeClientFactory.create(config)) {
+                return new ProbeCommand(client, out()).run(block, scan) ? 0 : 1;
             }
         }
     }
 
-    private static int runRollup(String[] args, PrintStream out) throws java.io.IOException {
-        java.time.LocalDate day = null;
-        int maxDays = 31;
-        for (int i = 1; i < args.length; i++) {
-            switch (args[i]) {
-                case "--day" -> {
-                    if (++i >= args.length) {
-                        throw new IllegalArgumentException("--day 后面要跟日期，如 2026-12-01");
-                    }
-                    try {
-                        day = java.time.LocalDate.parse(args[i]);
-                    } catch (java.time.format.DateTimeParseException e) {
-                        throw new IllegalArgumentException("--day 的格式是 2026-12-01，实际是: " + args[i]);
+    @Command(name = "parse", sortOptions = false,
+            description = "解析块：打印各类转账的数量和样例，拿去 Tronscan 核对")
+    static final class Parse extends Base {
+        @Option(names = "--block", paramLabel = "<block>", converter = BlockNumber.class,
+                description = "最后一个要解析的块（默认最新固化块）")
+        Long block;
+
+        @Option(names = "--count", paramLabel = "<n>", defaultValue = "1",
+                description = "连续解析多少个块（默认 ${DEFAULT-VALUE}，最多 100）")
+        int count;
+
+        @Option(names = "--show", paramLabel = "<n>", defaultValue = "3",
+                description = "每类转账打印几条样例（默认 ${DEFAULT-VALUE}）")
+        int show;
+
+        @Override
+        public Integer call() {
+            require(count >= 1 && count <= 100, "--count 取值 1–100（每个块要 2 次请求）");
+            require(show >= 0, "--show 不能为负数");
+            AppConfig config = loadConfig();
+            try (TronNodeClient client = NodeClientFactory.create(config)) {
+                return new ParseCommand(client, out()).run(block, count, show) ? 0 : 1;
+            }
+        }
+    }
+
+    @Command(name = "capture", sortOptions = false,
+            description = {"抓测试样例：每种交易挑一笔，存节点原始 JSON 和 Tronscan 的解析结果。",
+                    "目录里已有样例的种类会跳过，只补缺的"})
+    static final class Capture extends Base {
+        @Option(names = "--block", paramLabel = "<block>", converter = BlockNumber.class,
+                description = "从哪个块开始往前找（默认最新固化块）")
+        Long block;
+
+        @Option(names = "--scan", paramLabel = "<n>", defaultValue = "20",
+                description = "最多找多少个块（默认 ${DEFAULT-VALUE}，最多 200）")
+        int scan;
+
+        @Option(names = "--out", paramLabel = "<dir>", defaultValue = "src/test/resources/fixtures/real",
+                description = "存到哪里（默认 ${DEFAULT-VALUE}）")
+        Path dir;
+
+        @Option(names = "--no-tronscan", description = "不取 Tronscan 对照数据")
+        boolean noTronscan;
+
+        @Option(names = "--per-kind", paramLabel = "<n>", defaultValue = "1",
+                description = "每种交易要几笔样例（默认 ${DEFAULT-VALUE}，最多 10）")
+        int perKind;
+
+        @Option(names = "--all", description = "已有样例的种类也重新抓")
+        boolean all;
+
+        @Override
+        public Integer call() throws IOException, InterruptedException {
+            require(scan >= 1 && scan <= 200, "--scan 取值 1–200（每个块要 2 次请求）");
+            require(perKind >= 1 && perKind <= 10, "--per-kind 取值 1–10");
+            AppConfig config = loadConfig();
+            try (TronNodeClient client = NodeClientFactory.create(config)) {
+                if (!(client instanceof HttpTronNodeClient http)) {
+                    throw new IllegalStateException("capture 只支持 HTTP 节点（node.type=http）");
+                }
+                TronscanClient tronscan = noTronscan ? null
+                        : new TronscanClient(config.getString("tronscan.base-url"),
+                                config.getOptionalString("tronscan.api-key"));
+                try {
+                    return new CaptureCommand(http, tronscan, out(), dir).run(block, scan, all, perKind) ? 0 : 1;
+                } finally {
+                    if (tronscan != null) {
+                        tronscan.close();
                     }
                 }
-                case "--max-days" -> maxDays = (int) parseLong(args, ++i, "--max-days");
-                default -> throw new IllegalArgumentException("rollup 不认识的参数: " + args[i]);
-            }
-        }
-        if (maxDays < 1) {
-            throw new IllegalArgumentException("--max-days 至少为 1");
-        }
-        AppConfig config = AppConfig.load();
-        out.println("配置: " + config.localFileStatus());
-        try (ClickHouseClient ch = new ClickHouseClient(StoreConfig.clickHouse(config))) {
-            out.println("ClickHouse: " + ch.describe());
-            try (WriterLock lock = WriterLock.acquire(WriterLock.defaultDir(), ch.database())) {
-                return new RollupCommand(new DailyRollup(ch), out).run(day, maxDays) ? 0 : 1;
             }
         }
     }
 
-    private static long parseLong(String[] args, int i, String name) {
-        if (i >= args.length) {
-            throw new IllegalArgumentException(name + " 后面要跟一个数字");
-        }
-        try {
-            long v = Long.parseLong(args[i]);
-            if (v < 0) {
-                throw new IllegalArgumentException(name + " 不能为负数");
+    @Command(name = "coverage", sortOptions = false,
+            description = "实测数据源的历史数据从哪个块开始完整（回执、内部交易）")
+    static final class Coverage extends Base {
+        @Option(names = "--from", paramLabel = "<block>", converter = BlockNumber.class, defaultValue = "0",
+                description = "范围起点（默认 ${DEFAULT-VALUE}）")
+        long from;
+
+        @Option(names = "--to", paramLabel = "<block>", converter = BlockNumber.class,
+                description = "范围终点（默认最新固化块）")
+        Long to;
+
+        @Option(names = "--points", paramLabel = "<n>", defaultValue = "20",
+                description = "先等距抽查几个位置（默认 ${DEFAULT-VALUE}，2–100），再在「从没有到有」的两点之间二分")
+        int points;
+
+        @Override
+        public Integer call() {
+            require(points >= 2 && points <= 100, "--points 取值 2–100");
+            require(to == null || to > from, "--to 要大于 --from");
+            AppConfig config = loadConfig();
+            try (TronNodeClient client = NodeClientFactory.create(config)) {
+                return new CoverageCommand(client, out()).run(from, to, points) ? 0 : 1;
             }
-            return v;
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException(name + " 后面要跟一个数字，实际是: " + args[i]);
         }
     }
 
-    private static void printUsage(PrintStream out) {
-        out.println("""
-                用法: java -jar target/tron-collector.jar <命令> [参数]
+    @Command(name = "schema", sortOptions = false,
+            description = "建库，把表结构迁移到最新版本（已执行的版本不会再执行）")
+    static final class SchemaCommand extends Base {
+        @Option(names = "--repair", description = "迁移失败、人工清理之后，去掉失败记录")
+        boolean repair;
 
-                命令:
-                  probe              体检：连节点，取最新固化块、回执，检查批量接口和内部交易
-                    --block <块号>   指定要检查的块（默认最新固化块）
-                    --scan <数量>    检查内部交易时扫描多少个块（默认 10，每个块 1 次请求）
+        @Override
+        public Integer call() throws IOException {
+            AppConfig config = loadConfig();
+            try (ClickHouseClient ch = new ClickHouseClient(StoreConfig.clickHouse(config))) {
+                out().println("ClickHouse: " + ch.describe());
+                // Flyway 在 ClickHouse 上没有锁：拿写入锁，sync、ingest 在跑时不改表，两个 schema 也不会同时迁移
+                try (WriterLock lock = WriterLock.acquire(WriterLock.defaultDir(), ch.database())) {
+                    if (repair) {
+                        int n = Schema.repair(ch);
+                        out().println(n == 0 ? "✓ 没有失败的迁移记录，不用修"
+                                : "✓ 去掉了 " + n + " 条失败的迁移记录。再运行 schema，会重新执行这些版本");
+                        return 0;
+                    }
+                    int n = Schema.apply(ch);
+                    out().println(n == 0 ? "✓ 表结构已是最新，没有要执行的版本" : "✓ 执行了 " + n + " 个表结构版本");
+                    return 0;
+                }
+            }
+        }
+    }
 
-                  parse              解析块：打印各类转账的数量和样例，拿去 Tronscan 核对
-                    --block <块号>   最后一个要解析的块（默认最新固化块）
-                    --count <数量>   连续解析多少个块（默认 1，最多 100）
-                    --show <数量>    每类转账打印几条样例（默认 3）
-                  capture            抓测试样例：每种交易挑一笔，存节点原始 JSON 和 Tronscan 的解析结果。
-                                     目录里已有样例的种类会跳过，只补缺的
-                    --block <块号>   从哪个块开始往前找（默认最新固化块）
-                    --scan <数量>    最多找多少个块（默认 20）
-                    --out <目录>     存到哪里（默认 src/test/resources/fixtures/real）
-                    --no-tronscan    不取 Tronscan 对照数据
-                    --per-kind <数量> 每种交易要几笔样例（默认 1，最多 10）
-                    --all            已有样例的种类也重新抓
-                  coverage           实测数据源的历史数据从哪个块开始完整（回执、内部交易）
-                    --from <块号>    范围起点（默认 0）
-                    --to <块号>      范围终点（默认最新固化块）
-                    --points <数量>  先等距抽查几个位置（默认 20），再在「从没有到有」的两点之间二分
+    @Command(name = "ingest", sortOptions = false,
+            description = "取块、解析、写进 ClickHouse。已入库的块会跳过，可以放心重跑")
+    static final class Ingest extends Base {
+        @Option(names = "--block", paramLabel = "<block>", converter = BlockNumber.class,
+                description = "最后一个块（默认最新固化块）")
+        Long block;
 
-                  schema             建库，把表结构迁移到最新版本（已执行的版本不会再执行）
-                  schema --repair    迁移失败、人工清理之后，去掉失败记录
-                  ingest             取块、解析、写进 ClickHouse。已入库的块会跳过，可以放心重跑
-                    --block <块号>   最后一个块（默认最新固化块）
-                    --count <数量>   一共多少个块（默认 1，最多 10000，每个块 2 次请求）
-                    --batch <数量>   每批几个块一起写（默认 20）
-                    --reingest       先撤销这些块已有的入库再重写（换数据源后整段重灌用）
-                  rollup             重算日汇总 address_daily（只算块已全部入库的天，按 UTC 划分）
-                    --day <日期>     只算这一天，如 2026-12-01
-                    --max-days <数量> 不指定 --day 时，一次最多算几天（默认 31）
-                  sync               持续跟新块写库，空闲时按每日额度从新往旧补缺口。Ctrl-C 停（等这一批写完）
-                                     默认补库里已有范围内的缺口（从库里最小的块到跟块起点）
-                    --backfill-from <块号>  回填往下补到这个块（补更早的历史）
-                    --no-backfill    这次不回填
-                    --dry-run        只取数据、解析，不写库：检查数据源、节奏和额度
-                    --max-minutes <分钟>  跑这么久后自己停
+        @Option(names = "--count", paramLabel = "<n>", defaultValue = "1",
+                description = "一共多少个块（默认 ${DEFAULT-VALUE}，最多 10000，每个块 2 次请求）")
+        int count;
 
-                配置: 默认值见 src/main/resources/application.properties，
-                      API Key、ClickHouse 密码写在 config/local.properties（从 config/local.properties.example 复制）
-                """);
+        @Option(names = "--batch", paramLabel = "<n>", defaultValue = "20",
+                description = "每批几个块一起写（默认 ${DEFAULT-VALUE}，最多 100）")
+        int batch;
+
+        @Option(names = "--reingest", description = "先撤销这些块已有的入库再重写（换数据源后整段重灌用）")
+        boolean reingest;
+
+        @Override
+        public Integer call() throws IOException, InterruptedException {
+            require(count >= 1 && count <= 10_000, "--count 取值 1–10000（每个块要 2 次请求）");
+            require(batch >= 1 && batch <= 100, "--batch 取值 1–100");
+            AppConfig config = loadConfig();
+            try (ClickHouseClient ch = new ClickHouseClient(StoreConfig.clickHouse(config));
+                 TronNodeClient client = NodeClientFactory.create(config)) {
+                out().println("ClickHouse: " + ch.describe());
+                if (!Schema.exists(ch)) {
+                    out().println("✗ 库 " + ch.database() + " 里还没有表，请先运行 schema 命令");
+                    return 1;
+                }
+                ClickHouseWriter writer = new ClickHouseWriter(ch, StoreConfig.sourceName(config));
+                try (WriterLock lock = WriterLock.acquire(WriterLock.defaultDir(), ch.database())) {
+                    return new IngestCommand(client, writer, out()).run(block, count, batch, reingest) ? 0 : 1;
+                }
+            }
+        }
+    }
+
+    @Command(name = "rollup", sortOptions = false,
+            description = "重算日汇总 address_daily（只算块已全部入库的天，按 UTC 划分）")
+    static final class Rollup extends Base {
+        @Option(names = "--day", paramLabel = "<date>", description = "只算这一天，如 2026-12-01")
+        LocalDate day;
+
+        @Option(names = "--max-days", paramLabel = "<n>", defaultValue = "31",
+                description = "不指定 --day 时，一次最多算几天（默认 ${DEFAULT-VALUE}）")
+        int maxDays;
+
+        @Override
+        public Integer call() throws IOException {
+            require(maxDays >= 1, "--max-days 至少为 1");
+            AppConfig config = loadConfig();
+            try (ClickHouseClient ch = new ClickHouseClient(StoreConfig.clickHouse(config))) {
+                out().println("ClickHouse: " + ch.describe());
+                try (WriterLock lock = WriterLock.acquire(WriterLock.defaultDir(), ch.database())) {
+                    return new RollupCommand(new DailyRollup(ch), out()).run(day, maxDays) ? 0 : 1;
+                }
+            }
+        }
+    }
+
+    @Command(name = "sync", sortOptions = false,
+            description = {"持续跟新块写库，空闲时按每日额度从新往旧补缺口",
+                    "Ctrl-C 停（等这一批写完）",
+                    "默认补库里已有范围内的缺口（从库里最小的块到跟块起点）"})
+    static final class Sync extends Base {
+        @Option(names = "--backfill-from", paramLabel = "<block>", converter = BlockNumber.class,
+                description = "回填往下补到这个块（补更早的历史；覆盖配置 sync.backfill.from-block）")
+        Long backfillFrom;
+
+        @Option(names = "--no-backfill", description = "这次不回填")
+        boolean noBackfill;
+
+        @Option(names = "--dry-run", description = "只取数据、解析，不写库：检查数据源、节奏和额度")
+        boolean dryRun;
+
+        @Option(names = "--max-minutes", paramLabel = "<minutes>", description = "跑这么久后自己停")
+        Long maxMinutes;
+
+        SyncCommand.Options options() {
+            require(!(noBackfill && backfillFrom != null), "--no-backfill 和 --backfill-from 只能用一个");
+            require(maxMinutes == null || maxMinutes >= 1, "--max-minutes 至少 1");
+            return new SyncCommand.Options(dryRun, backfillFrom == null ? -1 : backfillFrom, noBackfill, maxMinutes);
+        }
+
+        @Override
+        public Integer call() throws IOException {
+            return SyncCommand.run(options(), out());
+        }
     }
 }

@@ -10,7 +10,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 /**
- * sync 命令：持续跟新块，空闲时按额度回填。Ctrl-C 会等当前这一批写完再退出。
+ * sync 命令：持续跟新块，空闲时按额度回填。Ctrl-C 会等当前这一批写完再退出。参数由 App 解析（picocli）。
  *
  * <pre>
  *   sync                          跟新块；空闲时按额度补库里已有范围内的缺口（从库里最小的块到跟块起点）
@@ -22,31 +22,11 @@ import java.util.concurrent.TimeUnit;
  */
 public final class SyncCommand {
 
-    /** 命令行参数解析后的选项。 */
-    record Options(boolean dryRun, long backfillFrom, boolean noBackfill, Long maxMinutes) {
+    private SyncCommand() {
     }
 
-    static Options parse(String[] args) {
-        boolean dryRun = false;
-        boolean noBackfill = false;
-        long from = -1;
-        Long maxMinutes = null;
-        for (int i = 1; i < args.length; i++) {
-            switch (args[i]) {
-                case "--dry-run" -> dryRun = true;
-                case "--no-backfill" -> noBackfill = true;
-                case "--backfill-from" -> from = number(args, ++i, "--backfill-from");
-                case "--max-minutes" -> maxMinutes = number(args, ++i, "--max-minutes");
-                default -> throw new IllegalArgumentException("sync 不认识的参数: " + args[i]);
-            }
-        }
-        if (noBackfill && from >= 0) {
-            throw new IllegalArgumentException("--no-backfill 和 --backfill-from 只能用一个");
-        }
-        if (maxMinutes != null && maxMinutes < 1) {
-            throw new IllegalArgumentException("--max-minutes 至少 1");
-        }
-        return new Options(dryRun, from, noBackfill, maxMinutes);
+    /** 命令行给的选项。backfillFrom 为 -1 表示没给（用配置）。 */
+    public record Options(boolean dryRun, long backfillFrom, boolean noBackfill, Long maxMinutes) {
     }
 
     static SyncSettings apply(SyncSettings s, Options o) {
@@ -59,8 +39,7 @@ public final class SyncCommand {
         return s;
     }
 
-    public static int run(String[] args, PrintStream out) throws java.io.IOException {
-        Options o = parse(args);
+    public static int run(Options o, PrintStream out) throws java.io.IOException {
         AppConfig config = AppConfig.load();
         out.println("配置: " + config.localFileStatus());
         SyncSettings settings = apply(SyncSettings.from(config), o);
@@ -106,21 +85,6 @@ public final class SyncCommand {
             } catch (IllegalStateException alreadyShuttingDown) {
                 // Ctrl-C 触发的退出：钩子已经在跑，不用管
             }
-        }
-    }
-
-    private static long number(String[] args, int i, String name) {
-        if (i >= args.length) {
-            throw new IllegalArgumentException(name + " 后面要跟一个数字");
-        }
-        try {
-            long v = Long.parseLong(args[i].replace("_", "").replace(",", ""));
-            if (v < 0) {
-                throw new IllegalArgumentException(name + " 不能为负数");
-            }
-            return v;
-        } catch (NumberFormatException e) {
-            throw new IllegalArgumentException(name + " 后面要跟一个数字，实际是: " + args[i]);
         }
     }
 }

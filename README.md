@@ -37,6 +37,7 @@ tron-collector/     第一层的采集程序（Java 25 + Maven）
 cd tron-collector
 cp config/local.properties.example config/local.properties   # 然后编辑它，填入服务商地址和 Key
 mvn package                                                   # 编译 + 跑单元测试 + 打包
+java -jar target/tron-collector.jar                           # 列出所有命令；<命令> --help 看这个命令的参数
 java -jar target/tron-collector.jar probe                     # 体检：连节点、取块、取回执
 java -jar target/tron-collector.jar parse                     # 解析最新固化块，打印转账统计和样例
 ```
