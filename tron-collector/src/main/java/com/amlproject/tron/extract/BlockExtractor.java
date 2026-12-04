@@ -47,8 +47,11 @@ import java.util.TreeMap;
  *       （节点开了 vm.saveFeaturedInternalTx 时），它们的金额不是转账，只计数。</li>
  *   <li><b>关系数据</b>（也只来自成功的交易）：资源代理和收回、账户激活（AccountCreateContract）和权限变更、
  *       真 USDT 合约发出的黑名单事件。</li>
- *   <li><b>没解析的日志原样保存：</b>4 个 topic 的 Transfer（一般是 NFT）、格式不对的 Transfer 或黑名单事件，
- *       进 {@link UnparsedLog}，以后能重新解析。</li>
+ *   <li><b>授权：</b>任何合约发出的 Approval(owner, spender, value) 进 {@link TokenApproval}，额度为 0（撤销）的也保留。</li>
+ *   <li><b>白名单事件</b>（跨链桥、USDC 冻结等，见 {@link ContractEvents}）原样进 {@link ContractEvent}。</li>
+ *   <li><b>交易备注</b>（raw_data.data）原样进交易摘要，失败的交易也带。</li>
+ *   <li><b>没解析的日志原样保存：</b>4 个 topic 的 Transfer 或 Approval（一般是 NFT）、格式不对的 Transfer、Approval
+ *       或黑名单事件，进 {@link UnparsedLog}，以后能重新解析。</li>
  * </ol>
  *
  * <p>解析不了的东西不丢、不猜，记进 {@link ExtractionStats}。数据本身自相矛盾时（如 TRX 转账没有收款人）直接抛异常，
@@ -56,10 +59,18 @@ import java.util.TreeMap;
  */
 public final class BlockExtractor {
 
+    /**
+     * 解析规则的版本号，写进 blocks.extractor_version。同一个块，版本号相同，解析出来的行就一样。
+     * <b>改了会改变输出的规则（多存一类数据、白名单变了、字段含义变了）就加 1</b>，之后用 refresh 命令把旧版本的块
+     * 撤销提交，回填会按新规则重写它们。
+     * 1 = 2026-12-04 之前（库里这一列的默认值）；2 = 加了授权事件、交易备注、白名单事件。
+     */
+    public static final int VERSION = 2;
+
     /** Transfer(address,address,uint256) 事件签名的 Keccak-256 哈希，所有 TRC20/ERC20 代币都一样。 */
     public static final String TRANSFER_TOPIC = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
 
-    /** ERC20/TRC20 的 Approval(address,address,uint256)。授权事件量大，不存。 */
+    /** ERC20/TRC20 的 Approval(address,address,uint256)。TRC721 的授权签名一样，但带 4 个 topic。 */
     public static final String APPROVAL_TOPIC = "8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
 
     /** 内部交易里真正转移了钱的操作（java-tron 默认只保存这几种）。suicide 是合约自毁时把余额转给继承人。 */
@@ -152,7 +163,7 @@ public final class BlockExtractor {
         }
         return new BlockExtraction(block.number(), block.blockId(), block.parentHash(), block.timestampMs(),
                 summaries, transfers, rel.delegations, rel.accountEvents, rel.blacklistEvents, rel.unparsedLogs,
-                coverage.hasInternalTx(block.number()),
+                rel.approvals, rel.contractEvents, coverage.hasInternalTx(block.number()),
                 new ExtractionStats(byType, failed, logProblems[0], logProblems[1], unparsed, nonTransferInternals));
     }
 
@@ -162,6 +173,8 @@ public final class BlockExtractor {
         final List<AccountEvent> accountEvents = new ArrayList<>();
         final List<BlacklistEvent> blacklistEvents = new ArrayList<>();
         final List<UnparsedLog> unparsedLogs = new ArrayList<>();
+        final List<TokenApproval> approvals = new ArrayList<>();
+        final List<ContractEvent> contractEvents = new ArrayList<>();
     }
 
     /** 一笔交易的定位信息，生成转账时每条都要带上。 */
@@ -298,8 +311,9 @@ public final class BlockExtractor {
     }
 
     /**
-     * 回执日志：TRC20 Transfer 事件 → 转账；真 USDT 合约的黑名单事件 → 黑名单表；
-     * 真 USDT 合约的其他事件（增发、销毁等，Approval 除外）→ 原样存，阶段 4 对账用；别的合约的其他日志不关心。
+     * 回执日志：TRC20 Transfer 事件 → 转账；Approval → 授权表；白名单事件 → 原样存；真 USDT 合约的黑名单事件 → 黑名单表；
+     * 真 USDT 合约的其他事件（增发、销毁等）→ 原样存，阶段 4 对账用；别的合约的其他日志不关心。
+     * 这几类的 topic0 互不相同，一条日志只会进其中一处。
      */
     private static void logs(Ctx ctx, List<Log> logs, List<Transfer> transfers, Relations rel, int[] problems) {
         for (int i = 0; i < logs.size(); i++) {
@@ -311,6 +325,13 @@ public final class BlockExtractor {
             String topic0 = strip0x(topics.get(0)).toLowerCase(Locale.ROOT);
             if (TRANSFER_TOPIC.equals(topic0)) {
                 trc20Transfer(ctx, i, log, transfers, rel, problems);
+            } else if (APPROVAL_TOPIC.equals(topic0)) {
+                approval(ctx, i, log, rel);
+            } else if (ContractEvents.ALLOWLIST.containsKey(topic0)) {
+                String contract = lenientBase58(log.address());
+                rel.contractEvents.add(new ContractEvent(ctx.blockNumber(), ctx.blockTimeMs(), ctx.txHash(),
+                        ctx.txIndex(), i, contract != null ? contract : (log.address() == null ? "" : log.address()),
+                        ContractEvents.ALLOWLIST.get(topic0), topic0, topics, log.data() == null ? "" : log.data()));
             } else if (KnownTokens.USDT.equals(lenientBase58(log.address()))) {
                 if (BLACKLIST_TOPICS.containsKey(topic0)) {
                     blacklistEvent(ctx, i, log, BLACKLIST_TOPICS.get(topic0), rel);
@@ -358,6 +379,43 @@ public final class BlockExtractor {
         } catch (IllegalArgumentException e) {
             problems[1]++;
             rel.unparsedLogs.add(unparsed(ctx, i, log, UnparsedLog.Reason.TRANSFER_MALFORMED));
+        }
+    }
+
+    /**
+     * 授权事件 Approval(owner, spender, value)。和 Transfer 一样有两种写法：标准的 owner、spender 带 indexed（3 个 topic，
+     * 额度在 data）；少数老代币三个参数都在 data 里（1 个 topic，data 192 位）。4 个 topic 一般是 NFT 的授权（第 3 个是
+     * NFT 编号，不是额度），格式对不上或地址不合法的，都原样进 unparsed_logs，不猜。
+     */
+    private static void approval(Ctx ctx, int i, Log log, Relations rel) {
+        List<String> topics = log.topics();
+        String data = strip0x(log.data() == null ? "" : log.data());
+        if (topics.size() == 4) {
+            rel.unparsedLogs.add(unparsed(ctx, i, log, UnparsedLog.Reason.APPROVAL_4_TOPICS));
+            return;
+        }
+        try {
+            String owner;
+            String spender;
+            String value;
+            if (topics.size() == 3 && data.length() == 64) {
+                owner = TronAddress.fromTopic(topics.get(1));
+                spender = TronAddress.fromTopic(topics.get(2));
+                value = data;
+            } else if (topics.size() == 1 && data.length() == 192) {
+                owner = TronAddress.fromTopic(data.substring(0, 64));
+                spender = TronAddress.fromTopic(data.substring(64, 128));
+                value = data.substring(128);
+            } else {
+                throw new IllegalArgumentException("参数个数或长度不对");
+            }
+            if (log.address() == null) {
+                throw new IllegalArgumentException("没有发出事件的合约");
+            }
+            rel.approvals.add(new TokenApproval(ctx.blockNumber(), ctx.blockTimeMs(), ctx.txHash(), ctx.txIndex(), i,
+                    TronAddress.hexToBase58(log.address()), owner, spender, new BigInteger(value, 16)));
+        } catch (IllegalArgumentException e) {
+            rel.unparsedLogs.add(unparsed(ctx, i, log, UnparsedLog.Reason.APPROVAL_MALFORMED));
         }
     }
 
@@ -455,7 +513,8 @@ public final class BlockExtractor {
         TransactionInfo.Resources r = info.resources();
         return new TxSummary(ctx.blockNumber(), ctx.blockTimeMs(), ctx.txHash(), ctx.txIndex(), c.type(),
                 lenientBase58(c.ownerAddress()), lenientBase58(target), success, tx.contractRet(),
-                info.feeSun(), r.energyUsageTotal(), r.energyFeeSun(), r.netUsage(), r.netFeeSun(), rawParams, rawReceipt);
+                info.feeSun(), r.energyUsageTotal(), r.energyFeeSun(), r.netUsage(), r.netFeeSun(), rawParams, rawReceipt,
+                tx.memo());
     }
 
     /** 转账里的地址必须存在且合法，否则这条数据有问题，宁可让整块失败重试，也不写残缺数据。 */

@@ -98,15 +98,46 @@ class ClickHouseIntegrationTest {
                 + "请用 docker run ... -e TZ=Asia/Shanghai 重新起一个测试库");
     }
 
-    /** 建库时执行了第 1 版并记了下来；再迁移一次什么都不做。 */
+    /** 建库时执行了全部版本并记了下来；再迁移一次什么都不做。 */
     @Test
     void schemaCanBeAppliedAgain() {
         assertTrue(Schema.exists(ch));
-        assertEquals(1, ch.queryLong("SELECT count() FROM " + ch.database()
-                + ".flyway_schema_history WHERE version = '1' AND success"));
+        assertEquals(6, ch.queryLong("SELECT count() FROM " + ch.database()
+                + ".flyway_schema_history WHERE success AND version IN ('1', '2', '3', '4', '5', '6')"));
         assertEquals(0, Schema.apply(ch));
-        assertEquals(12, ch.queryLong("SELECT count() FROM system.tables WHERE database = '" + ch.database()
-                + "' AND name != 'flyway_schema_history'"), "10 张表 + 2 个物化视图");
+        assertEquals(14, ch.queryLong("SELECT count() FROM system.tables WHERE database = '" + ch.database()
+                + "' AND name != 'flyway_schema_history'"), "12 张表 + 2 个物化视图");
+    }
+
+    /**
+     * 第 1 版建的库（服务器上就是）升级到新版本：已有数据不动，旧块的解析版本读出来是 1，旧交易的备注是 NULL；
+     * 第 6 版给 unparsed_logs 的 Enum 加值，只改表定义，不应该产生要重写数据的 mutation。
+     */
+    @Test
+    void upgradingAVersion1DatabaseKeepsOldRowsAndMarksThemVersion1() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("migrations");
+        try (java.io.InputStream v1 = Schema.class.getResourceAsStream("/db/migration/clickhouse/V1__init.sql")) {
+            java.nio.file.Files.copy(v1, dir.resolve("V1__init.sql"));
+        }
+        ch.execute("DROP DATABASE " + ch.database());
+        Schema.apply(ch, "filesystem:" + dir);
+        RowMapper.Rows rows = RowMapper.map(List.of(StoreFixtures.everyTable(100, D)), "s");
+        ObjectNode oldBlock = rows.blocks().get(0).deepCopy();
+        oldBlock.remove("extractor_version");
+        ObjectNode oldTx = rows.detail().get("transactions").get(0).deepCopy();
+        oldTx.remove("memo");
+        ch.insert("transactions", List.of(oldTx));
+        ch.insert("blocks", List.of(oldBlock));
+        ObjectNode oldLog = rows.detail().get("unparsed_logs").get(0).deepCopy();
+        ch.insert("unparsed_logs", List.of(oldLog));
+
+        assertEquals(5, Schema.apply(ch), "在第 1 版的库上执行第 2–6 版");
+        assertEquals(1, ch.queryLong("SELECT extractor_version FROM " + ch.database() + ".blocks"));
+        assertEquals(1, ch.queryLong("SELECT count() FROM " + ch.database() + ".transactions WHERE memo IS NULL"));
+        assertEquals("transfer_4_topics", ch.query("SELECT toString(reason) AS r FROM " + ch.database()
+                + ".unparsed_logs").get(0).get("r").asText(), "Enum 加值后旧行的值不变");
+        assertEquals(0, ch.queryLong("SELECT count() FROM system.mutations WHERE database = '" + ch.database() + "'"),
+                "加列、建表、Enum 加值都只改表定义");
     }
 
     /**
@@ -122,6 +153,7 @@ class ClickHouseIntegrationTest {
         java.nio.file.Path v2 = dir.resolve("V2__add_note.sql");
         java.nio.file.Files.writeString(v2, "ALTER TABLE ${db}.no_such_table ADD COLUMN note String DEFAULT '';\n");
         String location = "filesystem:" + dir;
+        ch.execute("DROP DATABASE " + ch.database()); // 从只有第 1 版的库开始（建库时已执行了全部真版本，版本号会撞）
         IllegalStateException failed = assertThrows(IllegalStateException.class, () -> Schema.apply(ch, location));
         assertTrue(failed.getMessage().contains("no_such_table"), failed.getMessage());
         IllegalStateException refused = assertThrows(IllegalStateException.class, () -> Schema.apply(ch, location));
@@ -146,6 +178,10 @@ class ClickHouseIntegrationTest {
             for (JsonNode r : ch.query("SELECT name FROM system.columns WHERE database = '" + ch.database()
                     + "' AND table = '" + e.getKey() + "' AND default_kind = ''")) {
                 columns.add(r.get("name").asText());
+            }
+            // 有默认值、但程序必须自己写的列：默认值是给加这一列之前写的旧行用的，新行落成默认值就错了
+            if (e.getKey().equals("blocks")) {
+                columns.add("extractor_version");
             }
             assertEquals(columns, fields, e.getKey());
         }
@@ -644,5 +680,125 @@ class ClickHouseIntegrationTest {
         @Override
         public void close() {
         }
+    }
+
+    // ===================== 解析版本 2：新表、新列、重刷旧块 =====================
+
+    @Test
+    void newTablesAndColumnsRoundTrip() {
+        new ClickHouseWriter(ch, "s").write(List.of(StoreFixtures.everyTable(100, D)));
+        String db = ch.database();
+        assertEquals(2, ch.queryLong("SELECT extractor_version FROM " + db + ".blocks"));
+        assertEquals("=:o:", ch.query("SELECT substring(unhex(memo), 1, 4) AS m FROM " + db
+                + ".transactions WHERE tx_index = 0").get(0).get("m").asText(), "备注存十六进制，unhex 还原字节");
+        JsonNode a = ch.query("SELECT token, owner, spender, toString(amount_raw) AS amt FROM " + db + ".token_approvals").get(0);
+        assertEquals(StoreFixtures.C, a.get("token").asText());
+        assertEquals(BigInteger.TWO.pow(256).subtract(BigInteger.ONE).toString(), a.get("amt").asText(), "无限授权存得下");
+        JsonNode e = ch.query("SELECT event, topic0, length(topics) AS n, data FROM " + db + ".contract_events").get(0);
+        assertEquals("OFTSent", e.get("event").asText());
+        assertEquals(2, e.get("n").asInt());
+        assertEquals("approval_4_topics", ch.query("SELECT toString(reason) AS r FROM " + db
+                + ".unparsed_logs WHERE log_index = 6").get(0).get("r").asText());
+    }
+
+    /** 模拟升级前写的块：blocks 的行不带 extractor_version 列，落成默认值 1（和服务器上老程序写的一样）。 */
+    void markVersion1(List<BlockExtraction> blocks) {
+        List<ObjectNode> old = new ArrayList<>();
+        for (ObjectNode b : RowMapper.map(blocks, "s").blocks()) {
+            ObjectNode o = b.deepCopy();
+            o.remove("extractor_version");
+            old.add(o);
+        }
+        ch.delete("DELETE FROM " + ch.database() + ".blocks WHERE block_number IN ("
+                + String.join(",", blocks.stream().map(b -> String.valueOf(b.blockNumber())).toList()) + ")");
+        ch.insert("blocks", old);
+    }
+
+    /**
+     * refresh：只撤销旧版本的块、只删它们的明细；新版本的块（哪怕夹在中间）原样不动。之后照常写入就按新规则补回来，
+     * 不加 FINAL 也没有重复。旧块跨两个月份分区，检查删除的时间条件没把别的分区漏掉。
+     */
+    @Test
+    void refreshUncommitsOnlyOutdatedBlocksAndTheirDetailsAndTheRewriteHasNoDuplicates() {
+        List<BlockExtraction> all = List.of(StoreFixtures.everyTable(100, D), StoreFixtures.everyTable(101, D + 3_000),
+                StoreFixtures.everyTable(102, D + 6_000), StoreFixtures.everyTable(103, D + 9_000),
+                StoreFixtures.everyTable(104, D + 40 * DAY_MS));
+        ClickHouseWriter w = new ClickHouseWriter(ch, "s");
+        w.write(all);
+        Map<String, Long> full = new java.util.LinkedHashMap<>();
+        for (String t : RowMapper.DETAIL_TABLES) {
+            full.put(t, count(t));
+        }
+        markVersion1(List.of(all.get(0), all.get(1), all.get(2), all.get(4)));
+
+        ClickHouseWriter.Outdated o = w.outdated(2, 0, 1_000);
+        assertEquals(4, o.blocks());
+        assertEquals("[100, 102] [104, 104]", o.ranges().stream().map(r -> "[" + r[0] + ", " + r[1] + "]")
+                .collect(java.util.stream.Collectors.joining(" ")), "103 是新版本，把旧块切成两段");
+        assertTrue(w.outdated(2, 101, 104).blocks() == 2, "按区间筛：101、102");
+
+        Map<String, Long> deleted = w.uncommitOutdated(o);
+        assertEquals(4L, deleted.get("blocks"));
+        assertEquals(java.util.Set.of(103L), w.committed(0, 1_000), "只剩新版本的 103");
+        for (String t : RowMapper.DETAIL_TABLES) {
+            assertEquals(full.get(t) / 5, count(t), t + "：只剩 103 的明细");
+            assertEquals(full.get(t) / 5 * 4, deleted.get(t), t + "：删掉的行数如实报告");
+        }
+
+        ClickHouseWriter.Result r = w.write(all);
+        assertEquals(4, r.written());
+        assertEquals(1, r.skipped());
+        assertTrue(r.leftoversDeleted().isEmpty(), "明细已经一次删干净，重写时不用再逐批清");
+        for (String t : RowMapper.DETAIL_TABLES) {
+            assertEquals(full.get(t), count(t), t + "：重写后不加 FINAL 也没有重复");
+        }
+        assertTrue(w.outdated(2, 0, 1_000).isEmpty());
+        assertEquals(5, count("blocks", "extractor_version = 2"));
+    }
+
+    /** 同一个块合并前可能有两行（撤销后重写）：只要有一行是新版本，它就不算旧块，不能被撤销。 */
+    @Test
+    void aBlockWithAnyCurrentVersionRowIsNotOutdated() {
+        BlockExtraction b = StoreFixtures.everyTable(100, D);
+        ClickHouseWriter w = new ClickHouseWriter(ch, "s");
+        w.write(List.of(b));
+        ObjectNode old = RowMapper.map(List.of(b), "s").blocks().get(0).deepCopy();
+        old.remove("extractor_version");
+        ch.insert("blocks", List.of(old));
+        assertEquals(2, count("blocks"), "一行版本 1、一行版本 2");
+        assertTrue(w.outdated(2, 0, 1_000).isEmpty());
+    }
+
+    @Test
+    void refreshCommandDryRunListsButDeletesNothing() {
+        List<BlockExtraction> all = List.of(StoreFixtures.everyTable(100, D), StoreFixtures.everyTable(101, D + 3_000));
+        ClickHouseWriter w = new ClickHouseWriter(ch, "s");
+        w.write(all);
+        markVersion1(all);
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        new RefreshCommand(w, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(2, 0, null, true);
+        String out = buf.toString(StandardCharsets.UTF_8);
+        assertTrue(out.contains("2 个") && out.contains("100–101") && out.contains("没有删"), out);
+        assertEquals(2, count("blocks"));
+
+        buf.reset();
+        new RefreshCommand(w, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(2, 0, null, false);
+        assertEquals(0, count("blocks"));
+        assertEquals(0, count("transactions"));
+        buf.reset();
+        new RefreshCommand(w, new PrintStream(buf, true, StandardCharsets.UTF_8)).run(2, 0, null, false);
+        assertTrue(buf.toString(StandardCharsets.UTF_8).contains("一个块都没有"), "再跑一次什么都不做");
+    }
+
+    /** 迁移里新建的表只要有 block_number（按块写的明细），就必须登记进清残留和重刷的清单。 */
+    @Test
+    void everyPerBlockTableInTheDatabaseIsInTheCleanupList() {
+        Set<String> perBlock = new TreeSet<>();
+        for (JsonNode r : ch.query("SELECT DISTINCT c.table AS t FROM system.columns c JOIN system.tables s"
+                + " ON s.database = c.database AND s.name = c.table WHERE c.database = '" + ch.database()
+                + "' AND c.name = 'block_number' AND s.engine LIKE '%MergeTree' AND c.table != 'blocks'")) {
+            perBlock.add(r.get("t").asText());
+        }
+        assertEquals(perBlock, new TreeSet<>(RowMapper.DETAIL_TABLES));
     }
 }

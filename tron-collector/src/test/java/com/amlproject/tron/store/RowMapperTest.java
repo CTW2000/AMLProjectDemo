@@ -24,7 +24,7 @@ class RowMapperTest {
     void everyTableGetsItsRowsWithDatabaseUnits() {
         RowMapper.Rows rows = RowMapper.map(List.of(StoreFixtures.everyTable(100, TIME_MS)), "api.zan.top");
         for (String t : RowMapper.INSERT_ORDER) {
-            assertEquals(t.equals("transactions") ? 3 : 1, rows.detail().get(t).size(), t);
+            assertEquals(t.equals("transactions") ? 3 : t.equals("unparsed_logs") ? 2 : 1, rows.detail().get(t).size(), t);
         }
         ObjectNode tx = rows.detail().get("transactions").get(2);
         assertEquals(1_796_228_883L, tx.get("block_time").asLong(), "毫秒换成秒（Unix 时间戳），和服务器时区无关");
@@ -59,17 +59,21 @@ class RowMapperTest {
         BlockExtraction b = StoreFixtures.everyTable(100, TIME_MS);
         Map<String, BlockExtraction> doubled = new java.util.LinkedHashMap<>();
         doubled.put("transactions", with(b, twice(b.transactions()), b.transfers(), b.delegations(), b.accountEvents(),
-                b.blacklistEvents(), b.unparsedLogs()));
+                b.blacklistEvents(), b.unparsedLogs(), b.approvals(), b.contractEvents()));
         doubled.put("transfers", with(b, b.transactions(), twice(b.transfers()), b.delegations(), b.accountEvents(),
-                b.blacklistEvents(), b.unparsedLogs()));
+                b.blacklistEvents(), b.unparsedLogs(), b.approvals(), b.contractEvents()));
         doubled.put("resource_delegations", with(b, b.transactions(), b.transfers(), twice(b.delegations()),
-                b.accountEvents(), b.blacklistEvents(), b.unparsedLogs()));
+                b.accountEvents(), b.blacklistEvents(), b.unparsedLogs(), b.approvals(), b.contractEvents()));
         doubled.put("account_events", with(b, b.transactions(), b.transfers(), b.delegations(), twice(b.accountEvents()),
-                b.blacklistEvents(), b.unparsedLogs()));
+                b.blacklistEvents(), b.unparsedLogs(), b.approvals(), b.contractEvents()));
         doubled.put("usdt_blacklist_events", with(b, b.transactions(), b.transfers(), b.delegations(), b.accountEvents(),
-                twice(b.blacklistEvents()), b.unparsedLogs()));
+                twice(b.blacklistEvents()), b.unparsedLogs(), b.approvals(), b.contractEvents()));
         doubled.put("unparsed_logs", with(b, b.transactions(), b.transfers(), b.delegations(), b.accountEvents(),
-                b.blacklistEvents(), twice(b.unparsedLogs())));
+                b.blacklistEvents(), twice(b.unparsedLogs()), b.approvals(), b.contractEvents()));
+        doubled.put("token_approvals", with(b, b.transactions(), b.transfers(), b.delegations(), b.accountEvents(),
+                b.blacklistEvents(), b.unparsedLogs(), twice(b.approvals()), b.contractEvents()));
+        doubled.put("contract_events", with(b, b.transactions(), b.transfers(), b.delegations(), b.accountEvents(),
+                b.blacklistEvents(), b.unparsedLogs(), b.approvals(), twice(b.contractEvents())));
         assertEquals(java.util.Set.copyOf(RowMapper.INSERT_ORDER), doubled.keySet(), "每张直接写的表都要有一个用例");
         for (Map.Entry<String, BlockExtraction> e : doubled.entrySet()) {
             IllegalStateException x = assertThrows(IllegalStateException.class,
@@ -91,9 +95,11 @@ class RowMapperTest {
                                         List<com.amlproject.tron.extract.ResourceDelegation> delegations,
                                         List<com.amlproject.tron.extract.AccountEvent> events,
                                         List<com.amlproject.tron.extract.BlacklistEvent> blacklist,
-                                        List<com.amlproject.tron.extract.UnparsedLog> unparsed) {
+                                        List<com.amlproject.tron.extract.UnparsedLog> unparsed,
+                                        List<com.amlproject.tron.extract.TokenApproval> approvals,
+                                        List<com.amlproject.tron.extract.ContractEvent> contractEvents) {
         return new BlockExtraction(b.blockNumber(), b.blockHash(), b.parentHash(), b.blockTimeMs(), txs, transfers,
-                delegations, events, blacklist, unparsed, b.internalTxRecorded(), b.stats());
+                delegations, events, blacklist, unparsed, approvals, contractEvents, b.internalTxRecorded(), b.stats());
     }
 
     @Test
@@ -129,5 +135,69 @@ class RowMapperTest {
         expected.add("address_transfers");   // 物化视图写的
         assertEquals(expected, java.util.Set.copyOf(RowMapper.DETAIL_TABLES));
         assertEquals(RowMapper.INSERT_ORDER.size() + 1, RowMapper.DETAIL_TABLES.size());
+    }
+
+    // ===================== 解析版本 2 =====================
+
+    @Test
+    void blocksRowCarriesTheParserVersionSoOldBlocksCanBeFoundLater() {
+        RowMapper.Rows rows = RowMapper.map(List.of(StoreFixtures.everyTable(100, 1_764_633_600_000L)), "s");
+        assertEquals(com.amlproject.tron.extract.BlockExtractor.VERSION, rows.blocks().get(0).get("extractor_version").asInt(),
+                "不写这一列会落成默认值 1，新块就被当成旧块，之后又被重刷一遍");
+    }
+
+    @Test
+    void newTablesAndTheMemoColumnAreMapped() {
+        RowMapper.Rows rows = RowMapper.map(List.of(StoreFixtures.everyTable(100, 1_764_633_600_000L)), "s");
+        ObjectNode tx = rows.detail().get("transactions").get(0);
+        assertEquals("3d3a6f3aff", tx.get("memo").asText());
+        assertTrue(rows.detail().get("transactions").get(1).get("memo").isNull(), "没有备注写 NULL，不写空串");
+
+        ObjectNode a = rows.detail().get("token_approvals").get(0);
+        assertEquals(StoreFixtures.C, a.get("token").asText());
+        assertEquals(A, a.get("owner").asText());
+        assertEquals(B, a.get("spender").asText());
+        assertEquals(BigInteger.TWO.pow(256).subtract(BigInteger.ONE).toString(), a.get("amount_raw").asText(),
+                "UInt256 按十进制字符串写，不经过 double");
+        assertEquals(1, a.get("log_index").asInt());
+
+        ObjectNode e = rows.detail().get("contract_events").get(0);
+        assertEquals("OFTSent", e.get("event").asText());
+        assertEquals(2, e.get("topics").size());
+        assertEquals("0123", e.get("data").asText());
+    }
+
+    @Test
+    void twoApprovalsWithTheSameKeyInOneBlockAreRejected() {
+        BlockExtraction base = StoreFixtures.everyTable(100, 1_764_633_600_000L);
+        com.amlproject.tron.extract.TokenApproval a = base.approvals().get(0);
+        BlockExtraction dup = new BlockExtraction(base.blockNumber(), base.blockHash(), base.parentHash(),
+                base.blockTimeMs(), base.transactions(), base.transfers(), base.delegations(), base.accountEvents(),
+                base.blacklistEvents(), base.unparsedLogs(), List.of(a, a), base.contractEvents(),
+                base.internalTxRecorded(), base.stats());
+        IllegalStateException ex = assertThrows(IllegalStateException.class, () -> RowMapper.map(List.of(dup), "s"));
+        assertTrue(ex.getMessage().contains("token_approvals"), ex.getMessage());
+    }
+
+    @Test
+    void contractEventTopic0MustBeA64CharLowercaseHash() {
+        BlockExtraction base = StoreFixtures.everyTable(100, 1_764_633_600_000L);
+        com.amlproject.tron.extract.ContractEvent e = base.contractEvents().get(0);
+        BlockExtraction bad = new BlockExtraction(base.blockNumber(), base.blockHash(), base.parentHash(),
+                base.blockTimeMs(), base.transactions(), base.transfers(), base.delegations(), base.accountEvents(),
+                base.blacklistEvents(), base.unparsedLogs(), base.approvals(),
+                List.of(new com.amlproject.tron.extract.ContractEvent(e.blockNumber(), e.blockTimeMs(), e.txHash(),
+                        e.txIndex(), e.logIndex(), e.contract(), e.event(), "0x" + e.topic0(), e.topics(), e.data())),
+                base.internalTxRecorded(), base.stats());
+        assertThrows(IllegalStateException.class, () -> RowMapper.map(List.of(bad), "s"),
+                "FixedString(64) 遇到 66 个字符会报错、短了会补 \\0；按 topic0 查就查不到");
+    }
+
+    /** 程序写的每张明细表都要在「清残留」的清单里，否则写到一半失败留下的行永远清不掉，重写后就重复了。 */
+    @Test
+    void everyTableTheWriterWritesIsInTheLeftoverCleanupList() {
+        java.util.Set<String> expected = new java.util.TreeSet<>(RowMapper.INSERT_ORDER);
+        expected.add("address_transfers"); // 物化视图从 transfers 写进去的
+        assertEquals(expected, new java.util.TreeSet<>(RowMapper.DETAIL_TABLES));
     }
 }

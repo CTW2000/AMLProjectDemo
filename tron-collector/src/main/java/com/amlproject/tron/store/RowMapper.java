@@ -3,7 +3,10 @@ package com.amlproject.tron.store;
 import com.amlproject.tron.extract.AccountEvent;
 import com.amlproject.tron.extract.BlacklistEvent;
 import com.amlproject.tron.extract.BlockExtraction;
+import com.amlproject.tron.extract.BlockExtractor;
+import com.amlproject.tron.extract.ContractEvent;
 import com.amlproject.tron.extract.ResourceDelegation;
+import com.amlproject.tron.extract.TokenApproval;
 import com.amlproject.tron.extract.Transfer;
 import com.amlproject.tron.extract.TxSummary;
 import com.amlproject.tron.extract.UnparsedLog;
@@ -33,11 +36,12 @@ final class RowMapper {
 
     /** 一个块的所有明细都在这些表里（address_transfers 由物化视图从 transfers 生成）。清理残留时逐张删。 */
     static final List<String> DETAIL_TABLES = List.of("transactions", "transfers", "address_transfers",
-            "resource_delegations", "account_events", "usdt_blacklist_events", "unparsed_logs");
+            "resource_delegations", "account_events", "usdt_blacklist_events", "unparsed_logs", "token_approvals",
+            "contract_events");
 
     /** 写入程序直接写的明细表，按这个顺序写；blocks 最后写。 */
     static final List<String> INSERT_ORDER = List.of("transactions", "transfers", "resource_delegations",
-            "account_events", "usdt_blacklist_events", "unparsed_logs");
+            "account_events", "usdt_blacklist_events", "unparsed_logs", "token_approvals", "contract_events");
 
     /**
      * 程序直接写的每张表的排序键（列名，顺序同迁移脚本 V1__init.sql 的 ORDER BY）。写入前按它查重；
@@ -51,7 +55,9 @@ final class RowMapper {
             "resource_delegations", List.of("receiver_address", "block_number", "tx_index"),
             "account_events", List.of("address", "block_number", "tx_index", "event_type"),
             "usdt_blacklist_events", List.of("address", "block_number", "tx_index", "log_index"),
-            "unparsed_logs", List.of("block_number", "tx_index", "log_index"));
+            "unparsed_logs", List.of("block_number", "tx_index", "log_index"),
+            "token_approvals", List.of("owner", "token", "block_number", "tx_index", "log_index"),
+            "contract_events", List.of("topic0", "contract", "block_number", "tx_index", "log_index"));
 
     private static final JsonNodeFactory F = JsonNodeFactory.instance;
     private static final Pattern HASH = Pattern.compile("[0-9a-f]{64}");
@@ -91,7 +97,8 @@ final class RowMapper {
                         .put("net_usage", t.netUsage())
                         .put("net_fee_sun", t.netFeeSun())
                         .put("raw_params", t.rawParams())
-                        .put("raw_receipt", t.rawReceipt()));
+                        .put("raw_receipt", t.rawReceipt())
+                        .put("memo", t.memo()));
             }
             for (Transfer t : b.transfers()) {
                 detail.get("transfers").add(locate(n, time, t.txHash(), t.txIndex())
@@ -138,6 +145,24 @@ final class RowMapper {
                 row.put("data", l.data());
                 detail.get("unparsed_logs").add(row);
             }
+            for (TokenApproval a : b.approvals()) {
+                detail.get("token_approvals").add(locate(n, time, a.txHash(), a.txIndex())
+                        .put("log_index", a.logIndex())
+                        .put("token", a.token())
+                        .put("owner", a.owner())
+                        .put("spender", a.spender())
+                        .put("amount_raw", a.amountRaw().toString()));
+            }
+            for (ContractEvent e : b.contractEvents()) {
+                ObjectNode row = locate(n, time, e.txHash(), e.txIndex())
+                        .put("log_index", e.logIndex())
+                        .put("contract", e.contract())
+                        .put("event", e.event())
+                        .put("topic0", hash(e.topic0(), "事件 topic0", n));
+                row.set("topics", strings(e.topics()));
+                row.put("data", e.data());
+                detail.get("contract_events").add(row);
+            }
             blocks.add(F.objectNode()
                     .put("block_number", n)
                     .put("block_hash", hash(b.blockHash(), "块哈希", n))
@@ -146,7 +171,8 @@ final class RowMapper {
                     .put("tx_count", b.transactions().size())
                     .put("transfer_count", b.transfers().size())
                     .put("internal_tx_recorded", b.internalTxRecorded())
-                    .put("source", source));
+                    .put("source", source)
+                    .put("extractor_version", BlockExtractor.VERSION));
         }
         requireUniqueSortKeys("blocks", blocks); // 先查块：同一个块出现两次时，报这个比报它的交易重复更直接
         for (Map.Entry<String, List<ObjectNode>> e : detail.entrySet()) {

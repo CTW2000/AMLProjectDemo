@@ -41,7 +41,11 @@ public record UnparsedLog(
         /** 真 USDT 合约发出的黑名单事件，但格式和已知的不一样（合约升级过？）。正常应为 0。 */
         BLACKLIST_MALFORMED("blacklist_malformed"),
         /** 真 USDT 合约发出的其他事件（增发、销毁、暂停等，授权 Approval 除外）。增发不一定发 Transfer，对账要用。 */
-        USDT_OTHER("usdt_other");
+        USDT_OTHER("usdt_other"),
+        /** Approval 事件带 4 个 topic：一般是 TRC721（NFT）的授权，第 3 个参数是 NFT 编号，不是额度。 */
+        APPROVAL_4_TOPICS("approval_4_topics"),
+        /** 签名是 Approval，但参数个数或长度不对、地址不合法。 */
+        APPROVAL_MALFORMED("approval_malformed");
 
         private final String dbName;
 

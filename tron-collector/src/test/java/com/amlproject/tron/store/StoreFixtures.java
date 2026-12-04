@@ -3,6 +3,8 @@ package com.amlproject.tron.store;
 import com.amlproject.tron.extract.AccountEvent;
 import com.amlproject.tron.extract.BlacklistEvent;
 import com.amlproject.tron.extract.BlockExtraction;
+import com.amlproject.tron.extract.ContractEvent;
+import com.amlproject.tron.extract.TokenApproval;
 import com.amlproject.tron.extract.BlockExtractor;
 import com.amlproject.tron.extract.ExtractionStats;
 import com.amlproject.tron.extract.ResourceDelegation;
@@ -127,7 +129,7 @@ final class StoreFixtures {
         String tx2 = hash(number * 1000 + 2);
         List<TxSummary> txs = List.of(
                 new TxSummary(number, timeMs, tx0, 0, "AccountPermissionUpdateContract", A, null, true, "SUCCESS",
-                        100_000_000, 0, 0, 300, 0, null, null),
+                        100_000_000, 0, 0, 300, 0, null, null, "3d3a6f3aff"),
                 new TxSummary(number, timeMs, tx1, 1, "DelegateResourceContract", A, B, true, "SUCCESS", 0, 0, 0, 280,
                         0, null, null),
                 new TxSummary(number, timeMs, tx2, 2, "ExchangeTransactionContract", B, null, true, null, 0, 0, 0, 0, 0,
@@ -140,7 +142,13 @@ final class StoreFixtures {
                 List.of(new BlacklistEvent(number, timeMs, tx2, 2, 5,
                         BlacklistEvent.Kind.DESTROYED, B, BigInteger.valueOf(19_481_470_513L))),
                 List.of(new UnparsedLog(number, timeMs, tx2, 2, 4, UnparsedLog.Reason.TRANSFER_4_TOPICS, C,
-                        List.of("ddf252ad", "00", "01", "07"), "")),
+                        List.of("ddf252ad", "00", "01", "07"), ""),
+                        new UnparsedLog(number, timeMs, tx2, 2, 6, UnparsedLog.Reason.APPROVAL_4_TOPICS, C,
+                                List.of("8c5be1e5", "00", "01", "07"), "")),
+                List.of(new TokenApproval(number, timeMs, tx2, 2, 1, C, A, B, BigInteger.TWO.pow(256).subtract(BigInteger.ONE))),
+                List.of(new ContractEvent(number, timeMs, tx2, 2, 7, C, "OFTSent",
+                        "85496b760a4b7f8d66384b9df21b381f5d1b1e79f229a47aaf4c232edc2fe59a",
+                        List.of("85496b760a4b7f8d66384b9df21b381f5d1b1e79f229a47aaf4c232edc2fe59a", "ab"), "0123")),
                 true, emptyStats());
     }
 

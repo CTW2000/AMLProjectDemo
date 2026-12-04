@@ -15,6 +15,8 @@ import java.util.List;
  * @param accountEvents 成功的账户激活（AccountCreateContract）和权限变更，按块内顺序
  * @param blacklistEvents 真 USDT 合约发出的黑名单事件，按块内顺序
  * @param unparsedLogs 没能解析、原样保存的日志（4 个 topic 的 Transfer、格式不对的 Transfer 或黑名单事件），按块内顺序
+ * @param approvals    TRC20 授权事件（所有合约），按块内顺序
+ * @param contractEvents 白名单里的合约事件原文（{@link ContractEvents}），按块内顺序
  * @param internalTxRecorded 数据源在这个块有没有记录内部交易。false 时「没有内部转账」不代表链上真的没有
  *                     （数据源这段历史没开 vm.saveInternalTx），阶段 2 写进 blocks 表，查询时据此区分
  * @param stats        统计
@@ -30,8 +32,20 @@ public record BlockExtraction(
         List<AccountEvent> accountEvents,
         List<BlacklistEvent> blacklistEvents,
         List<UnparsedLog> unparsedLogs,
+        List<TokenApproval> approvals,
+        List<ContractEvent> contractEvents,
         boolean internalTxRecorded,
         ExtractionStats stats) {
+
+    /** 没有授权和白名单事件的块（测试用）。 */
+    public BlockExtraction(long blockNumber, String blockHash, String parentHash, long blockTimeMs,
+                           List<TxSummary> transactions, List<Transfer> transfers,
+                           List<ResourceDelegation> delegations, List<AccountEvent> accountEvents,
+                           List<BlacklistEvent> blacklistEvents, List<UnparsedLog> unparsedLogs,
+                           boolean internalTxRecorded, ExtractionStats stats) {
+        this(blockNumber, blockHash, parentHash, blockTimeMs, transactions, transfers, delegations, accountEvents,
+                blacklistEvents, unparsedLogs, List.of(), List.of(), internalTxRecorded, stats);
+    }
 
     public BlockExtraction {
         transactions = List.copyOf(transactions);
@@ -40,5 +54,7 @@ public record BlockExtraction(
         accountEvents = List.copyOf(accountEvents);
         blacklistEvents = List.copyOf(blacklistEvents);
         unparsedLogs = List.copyOf(unparsedLogs);
+        approvals = List.copyOf(approvals);
+        contractEvents = List.copyOf(contractEvents);
     }
 }
