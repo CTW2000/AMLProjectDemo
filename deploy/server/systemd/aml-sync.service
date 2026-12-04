@@ -16,6 +16,12 @@ ExecStart=%h/jre-25/bin/java -Xms256m -Xmx4g -jar %h/tron-collector/tron-collect
 Restart=on-failure
 RestartSec=120
 TimeoutStopSec=120
+# Java 收到停止信号（SIGTERM）后写完手上这批再退出，退出码是 143（128+15）。
+# 不加这行 systemd 会把每次正常停止记成「失败」，按「有没有失败的服务」做的报警会误报
+SuccessExitStatus=143
+# 但 SIGTERM 不是 systemd 发的（例如有人 kill 或 pkill java），也要拉起来，不能因为「算成功」就一直停着。
+# systemctl stop/restart 发的不受影响：systemd 自己停的服务从不自动重启
+RestartForceExitStatus=143
 Nice=10
 # 读写硬盘用空闲级，TRON 节点优先（sync 自己几乎不读写硬盘，主要是向节点和 ClickHouse 发请求）
 IOSchedulingClass=idle
