@@ -18,7 +18,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -35,7 +34,7 @@ import java.util.concurrent.Future;
  *       每批先从令牌桶里拿够「1 + 块数」个令牌（每天最多 N 次请求），拿不够就等。
  *       节点自己在追块时（最新固化块比现在晚超过 max-node-lag）不回填，让节点先追，见 {@link #nodeBehind}；
  *       和节点追块一起跑时改看硬盘压力，硬盘成了瓶颈就停，见 {@link #ioBusy}。
- *       回执可以几个请求同时取（parallel-requests），见 {@link #withReceipts}。</li>
+ *       取块和取回执可以几个请求同时发（parallel-requests），见 {@link #fetchTogether}。</li>
  *   <li><b>检查</b>：每小时取一次金丝雀块的回执，确认数据源还在记内部交易；跟块、回填时顺手数内部交易，
  *       连续 N 块都没有就报警。</li>
  *   <li><b>日汇总</b>：启动后马上、之后每小时重算一次已经完整的 UTC 天。</li>
@@ -118,8 +117,14 @@ public final class SyncLoop {
     private long nodeLagMs = -1;
     private boolean pausedForNode;
     private long pausedForNodeSince;
-    /** 并行取回执的线程；parallel-requests = 1 时没有（一个一个取，和原来一样）。 */
+    /** 回填并行取块、取回执的线程；parallel-requests = 1 时没有（一个一个取，和原来一样）。 */
     private ExecutorService receiptPool;
+    // 回填用时（上次状态行以来，只算写进去的批）：批数、块数、取块、块和回执都到、写库，看瓶颈在哪一步
+    private int timedBatches;
+    private long timedBlocks;
+    private long blocksNanos;
+    private long fetchNanos;
+    private long writeNanos;
     // 硬盘压力：上次读到的值（-1 = 读不到）、暂停状态、暂停过几次、一共停了多久
     private double ioPressure = -1;
     private String ioProblem;
@@ -324,7 +329,7 @@ public final class SyncLoop {
         if (s.backfillParallelRequests() > 1) {
             receiptPool = Executors.newFixedThreadPool(s.backfillParallelRequests(),
                     Thread.ofVirtual().name("backfill-receipts-", 0).factory());
-            say("回填同时取 " + s.backfillParallelRequests() + " 个块的回执（sync.backfill.parallel-requests）");
+            say("回填同时发 " + s.backfillParallelRequests() + " 个请求（取块和取回执合计，sync.backfill.parallel-requests）");
         }
         newPass(ticker.nanoTime());
         long size = tailStart - backfillFrom;
@@ -555,21 +560,24 @@ public final class SyncLoop {
     private void backfillStep() throws InterruptedException {
         BackfillPlan.Range r = pending;
         pending = null;
-        List<Block> blocks;
+        long t0 = ticker.nanoTime();
+        Fetched f;
         try {
-            blocks = fetch(r.start(), r.end());
+            f = receiptPool == null ? fetchInTurn(r) : fetchTogether(r);
         } catch (NodeException e) {
+            // 取块失败：这一批一个块都没有，下一轮再补
             passFailed += r.size();
             lastBackfillProblem = "块 " + r + "：" + e.getMessage();
             batchFailed();
             return;
         }
-        List<BlockWithReceipts> ready = withReceipts(blocks);
+        List<BlockWithReceipts> ready = f.ready();
         if (ready.isEmpty()) {
             batchFailed();
             return;
         }
         failedBatchesInARow = 0;
+        long t1 = ticker.nanoTime();
         try {
             write(ready);
         } catch (SyncStoppedException e) {
@@ -583,6 +591,11 @@ public final class SyncLoop {
         }
         passWritten += ready.size();
         backfillBlocks += ready.size();
+        timedBatches++;
+        timedBlocks += ready.size();
+        blocksNanos += f.blocksAt() - t0;
+        fetchNanos += t1 - t0;
+        writeNanos += ticker.nanoTime() - t1;
         String alarm = watch(backfillWatch, ready);
         if (alarm != null) {
             stopBackfill("回填时 " + alarm + "。最可能是配置漏了数据源的内部交易边界（node.history.internal-tx-from-block，"
@@ -591,40 +604,81 @@ public final class SyncLoop {
         }
     }
 
+    /** 一批取回来的块（取不到回执的块已经记成失败、不在里面），和取块那一步做完的时刻（看用时）。 */
+    private record Fetched(List<BlockWithReceipts> ready, long blocksAt) {
+    }
+
     /**
-     * 取一批块的回执。回填最慢的一步是一块一块等回执，parallel-requests > 1 时同时发这么多个请求。
-     * 某块取不到（节点错误）只记失败、下一轮再补，同一批的其他块照写；结果按块号顺序，和一个一个取一样。
-     * 节点错误以外的异常（程序问题）照旧往上抛。
+     * parallel-requests = 1：先取块，再一块一块取回执。某块的回执取不到只记失败、下一轮再补，同一批的其他块照写。
+     *
+     * @throws NodeException 取块失败（整批下一轮再补）
      */
-    private List<BlockWithReceipts> withReceipts(List<Block> blocks) throws InterruptedException {
+    private Fetched fetchInTurn(BackfillPlan.Range r) {
+        List<Block> blocks = fetch(r.start(), r.end());
+        long blocksAt = ticker.nanoTime();
         List<BlockWithReceipts> ready = new ArrayList<>();
-        if (receiptPool == null) {
-            for (Block b : blocks) {
-                try {
-                    ready.add(BlockWithReceipts.of(b, client.getTransactionInfos(b.number()), coverage));
-                } catch (NodeException e) {
-                    receiptsFailed(e);
-                }
-            }
-            return ready;
-        }
-        List<Callable<BlockWithReceipts>> tasks = new ArrayList<>();
         for (Block b : blocks) {
-            tasks.add(() -> BlockWithReceipts.of(b, client.getTransactionInfos(b.number()), coverage));
-        }
-        for (Future<BlockWithReceipts> f : receiptPool.invokeAll(tasks)) {
             try {
-                ready.add(f.get());
-            } catch (ExecutionException e) {
-                switch (e.getCause()) {
-                    case NodeException ne -> receiptsFailed(ne);
-                    case RuntimeException re -> throw re;
-                    case Error er -> throw er;
-                    default -> throw new IllegalStateException(e.getCause());
-                }
+                ready.add(BlockWithReceipts.of(b, client.getTransactionInfos(b.number()), coverage));
+            } catch (NodeException e) {
+                receiptsFailed(e);
             }
         }
-        return ready;
+        return new Fetched(ready, blocksAt);
+    }
+
+    /**
+     * parallel-requests > 1：取块和这批每块的回执一起交给线程池，同一时刻在节点上的请求合计不超过 parallel-requests。
+     * 回执只要块号、不用等块，所以不必先等取块：服务器上一批 100 块的取块（getblockbylimitnext，约 35 MB）要 1.3–1.5 秒，
+     * 原来这段时间回执一个都没在取。取块最慢，最先交出去，池子先跑它。
+     *
+     * <p>出错和一个一个取时一样：取块失败整批下一轮再补，还排着队的回执请求取消（已经在路上的结果扔掉，不白发一整批）；
+     * 某块的回执取不到（或和块对不上）只记失败，同一批的其他块照写；节点错误以外的异常（程序问题）照旧往上抛。
+     * 结果按块号顺序。
+     *
+     * @throws NodeException 取块失败
+     */
+    private Fetched fetchTogether(BackfillPlan.Range r) throws InterruptedException {
+        Future<List<Block>> blocksF = receiptPool.submit(() -> fetch(r.start(), r.end()));
+        List<Future<List<TransactionInfo>>> infos = new ArrayList<>(r.size());
+        for (long n = r.start(); n < r.end(); n++) {
+            long number = n;
+            infos.add(receiptPool.submit(() -> client.getTransactionInfos(number)));
+        }
+        List<Block> blocks;
+        try {
+            blocks = result(blocksF);
+        } catch (RuntimeException | Error e) {
+            infos.forEach(f -> f.cancel(false));
+            throw e;
+        }
+        long blocksAt = ticker.nanoTime();
+        List<BlockWithReceipts> ready = new ArrayList<>();
+        for (Block b : blocks) {
+            long i = b.number() - r.start();
+            if (i < 0 || i >= infos.size()) {
+                throw new IllegalStateException("取块 " + r + " 返回了区间外的块 " + b.number() + "（违反 getBlocks 的约定）");
+            }
+            try {
+                ready.add(BlockWithReceipts.of(b, result(infos.get((int) i)), coverage));
+            } catch (NodeException e) {
+                receiptsFailed(e);
+            }
+        }
+        return new Fetched(ready, blocksAt);
+    }
+
+    /** 等线程池里的一个请求做完，把它抛的异常原样抛出来（NodeException 留给调用方记失败，其他的是程序问题）。 */
+    private static <T> T result(Future<T> f) throws InterruptedException {
+        try {
+            return f.get();
+        } catch (ExecutionException e) {
+            switch (e.getCause()) {
+                case RuntimeException re -> throw re;
+                case Error er -> throw er;
+                default -> throw new IllegalStateException(e.getCause());
+            }
+        }
     }
 
     /** 这一块下一轮再试；同一批的其他块照写。 */
@@ -794,6 +848,16 @@ public final class SyncLoop {
             }
             if (plan != null) {
                 sb.append(String.format("，这一轮还剩约 %,d 块没扫", plan.remainingBlocks()));
+            }
+            if (timedBatches > 0) {
+                sb.append(String.format("\n   回填每批平均（最近 %,d 批，共 %,d 块）：取块 %.2f 秒，块和回执都到 %.2f 秒，写库 %.2f 秒",
+                        timedBatches, timedBlocks, blocksNanos / 1e9 / timedBatches, fetchNanos / 1e9 / timedBatches,
+                        writeNanos / 1e9 / timedBatches));
+                timedBatches = 0;
+                timedBlocks = 0;
+                blocksNanos = 0;
+                fetchNanos = 0;
+                writeNanos = 0;
             }
             if (plan != null && s.backfillMaxIoPressure() > 0) {
                 long paused = ioPausedNanos + (pausedForIo ? ticker.nanoTime() - pausedForIoSince : 0);
