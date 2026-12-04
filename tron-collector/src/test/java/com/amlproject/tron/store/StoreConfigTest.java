@@ -52,8 +52,19 @@ class StoreConfigTest {
     }
 
     @Test
+    void grpcIsNamedByTheSolidityTarget() throws IOException {
+        // 用户 2026-12-04 定的：按地址记。取块和回执走固化端口，所以是 solidity-target，不是 full-node-target
+        AppConfig c = config("""
+                node.type=grpc
+                node.grpc.full-node-target=10.0.0.10:50051
+                node.grpc.solidity-target= 10.0.0.10:50061\s
+                """);
+        assertEquals("10.0.0.10:50061", StoreConfig.sourceName(c));
+    }
+
+    @Test
     void refusesWhatItCannotName() throws IOException {
-        assertThrows(IllegalStateException.class, () -> StoreConfig.sourceName(config("node.type=grpc\n")));
+        assertThrows(IllegalStateException.class, () -> StoreConfig.sourceName(config("node.type=kafka\n")));
         assertThrows(IllegalArgumentException.class,
                 () -> StoreConfig.sourceName(config("node.http.finality=fast\n")));
     }

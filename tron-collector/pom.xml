@@ -29,6 +29,9 @@
         <!-- Flyway 的 ClickHouse 插件由社区维护，版本号自成一套；10.26.3 是对着 Flyway 13.12.2 编译的 -->
         <flyway-clickhouse.version>10.26.3</flyway-clickhouse.version>
         <picocli.version>4.7.7</picocli.version>
+        <!-- gRPC 取数：grpc-java 和 protobuf。protoc（生成代码的编译器）和运行时用同一个版本 -->
+        <grpc.version>1.86.0</grpc.version>
+        <protobuf.version>4.36.2</protobuf.version>
     </properties>
 
     <dependencies>
@@ -71,6 +74,30 @@
             <version>${clickhouse-java.version}</version>
         </dependency>
 
+        <!-- gRPC 取数（node.type=grpc）：节点的 .proto 定义在 src/main/protobuf（java-tron 官方，原样复制），
+             构建时生成 Java 类。grpc-netty-shaded 是网络层，自带改过包名的 Netty，不和别的依赖冲突。
+             grpc-protobuf 自己声明的 protobuf-java 是 3.25，这里显式用 4.x，和生成代码的 protoc 同版本 -->
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-netty-shaded</artifactId>
+            <version>${grpc.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-protobuf</artifactId>
+            <version>${grpc.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-stub</artifactId>
+            <version>${grpc.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.google.protobuf</groupId>
+            <artifactId>protobuf-java</artifactId>
+            <version>${protobuf.version}</version>
+        </dependency>
+
         <!-- 日志：代码里用 SLF4J 接口，Logback 负责实际输出 -->
         <dependency>
             <groupId>org.slf4j</groupId>
@@ -90,11 +117,42 @@
             <version>${junit.version}</version>
             <scope>test</scope>
         </dependency>
+        <!-- 测试里在本进程内起一个假的 gRPC 节点，检查超时、重试、报错怎么处理 -->
+        <dependency>
+            <groupId>io.grpc</groupId>
+            <artifactId>grpc-inprocess</artifactId>
+            <version>${grpc.version}</version>
+            <scope>test</scope>
+        </dependency>
     </dependencies>
 
     <build>
         <finalName>tron-collector</finalName>
         <plugins>
+            <!-- 把 src/main/protobuf 下的 .proto 生成 Java 代码（消息类 + gRPC 客户端桩）。
+                 protoc 和 grpc 的生成插件都从 Maven Central 按当前系统下载，不用自己装 -->
+            <plugin>
+                <groupId>io.github.ascopes</groupId>
+                <artifactId>protobuf-maven-plugin</artifactId>
+                <version>5.1.13</version>
+                <configuration>
+                    <protoc>${protobuf.version}</protoc>
+                    <plugins>
+                        <plugin kind="binary-maven">
+                            <groupId>io.grpc</groupId>
+                            <artifactId>protoc-gen-grpc-java</artifactId>
+                            <version>${grpc.version}</version>
+                        </plugin>
+                    </plugins>
+                </configuration>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>generate</goal>
+                        </goals>
+                    </execution>
+                </executions>
+            </plugin>
             <!-- 编译插件写死版本：不写时用 Maven 自带的默认版本，Mac 和云端可能不一样 -->
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>

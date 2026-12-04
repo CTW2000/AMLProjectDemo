@@ -4,6 +4,7 @@ import com.amlproject.tron.capture.CaptureCommand;
 import com.amlproject.tron.capture.TronscanClient;
 import com.amlproject.tron.config.AppConfig;
 import com.amlproject.tron.extract.ParseCommand;
+import com.amlproject.tron.node.GrpcTronNodeClient;
 import com.amlproject.tron.node.HttpTronNodeClient;
 import com.amlproject.tron.node.NodeClientFactory;
 import com.amlproject.tron.node.TronNodeClient;
@@ -14,6 +15,7 @@ import com.amlproject.tron.store.BalanceCommand;
 import com.amlproject.tron.store.ClickHouseClient;
 import com.amlproject.tron.store.ClickHouseException;
 import com.amlproject.tron.store.ClickHouseWriter;
+import com.amlproject.tron.store.CompareSourcesCommand;
 import com.amlproject.tron.store.DailyRollup;
 import com.amlproject.tron.store.IngestCommand;
 import com.amlproject.tron.store.RollupCommand;
@@ -41,6 +43,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.time.format.DateTimeParseException;
+import java.util.List;
 import java.util.concurrent.Callable;
 
 /**
@@ -59,6 +62,7 @@ import java.util.concurrent.Callable;
  *   java -jar target/tron-collector.jar rollup                重算已写全的天的日汇总
  *   java -jar target/tron-collector.jar sync                  持续跟新块写库，空闲时按额度回填（阶段 3）
  *   java -jar target/tron-collector.jar balance --address T…  按地址查 USDT 余额（只用库里的流水，数据不全就拒绝）
+ *   java -jar target/tron-collector.jar compare-sources --latest 20   同一批块用 HTTP 和 gRPC 各取一遍，逐字段比对
  * </pre>
  *
  * <p>退出码：0 成功；1 运行失败（连不上、数据不对、写文件失败）；2 参数或配置错误。
@@ -69,7 +73,8 @@ import java.util.concurrent.Callable;
         description = "AML 第一层：从 TRON 节点取块，解析后写进 ClickHouse",
         synopsisSubcommandLabel = "<命令>",
         subcommands = {App.Probe.class, App.Parse.class, App.Capture.class, App.Coverage.class, App.SchemaCommand.class,
-                App.Ingest.class, App.Rollup.class, App.Sync.class, App.Balance.class, CommandLine.HelpCommand.class},
+                App.Ingest.class, App.Rollup.class, App.Sync.class, App.Balance.class, App.CompareSources.class,
+                CommandLine.HelpCommand.class},
         footer = {"", "每个命令的参数: java -jar target/tron-collector.jar <命令> --help",
                 "配置: 默认值在 src/main/resources/application.properties；",
                 "      Key、密码写在 config/local.properties（照着 .example 复制一份）"})
@@ -508,6 +513,89 @@ public final class App implements Runnable {
             try (ClickHouseClient ch = new ClickHouseClient(StoreConfig.clickHouse(config))) {
                 out().println("ClickHouse: " + ch.describe());
                 return new BalanceCommand(new TokenBalances(ch, TokenBalances.USDT), out()).run(o) ? 0 : 1;
+            }
+        }
+    }
+
+    @Command(name = "compare-sources", sortOptions = false,
+            description = {"换传输方式前的比对：同一批块用 HTTP（node.http.*）和 gRPC（node.grpc.*）各取一遍，",
+                    "逐字段比 JSON 原文、解析结果和要写库的每一行。只读，不写库。全部一致退出码 0"})
+    static final class CompareSources extends Base {
+        @Option(names = "--blocks", paramLabel = "<list>", split = ",",
+                description = "指定块，逗号分隔，可以写区间：88000000,88000010-88000019")
+        List<String> blocks;
+
+        @Option(names = "--latest", paramLabel = "<n>", defaultValue = "0",
+                description = "再加上最新的 n 个固化块")
+        int latest;
+
+        @Option(names = "--random", paramLabel = "<n>", defaultValue = "0",
+                description = "再加上 n 个随机块，均匀分布在 [--from, --to]")
+        int random;
+
+        @Option(names = "--from", paramLabel = "<block>", converter = BlockNumber.class, defaultValue = "1",
+                description = "随机块的下界（默认 ${DEFAULT-VALUE}）")
+        long from;
+
+        @Option(names = "--to", paramLabel = "<block>", converter = BlockNumber.class,
+                description = "随机块的上界（默认两边共同的最新固化块）")
+        Long to;
+
+        @Option(names = "--seed", paramLabel = "<n>", defaultValue = "1",
+                description = "随机种子，同一个种子抽到同一批块（默认 ${DEFAULT-VALUE}）")
+        long seed;
+
+        @Option(names = "--pause-ms", paramLabel = "<ms>", defaultValue = "100",
+                description = "两个块之间歇多久，别和回填抢硬盘（默认 ${DEFAULT-VALUE}）")
+        long pauseMs;
+
+        @Option(names = "--save", paramLabel = "<dir>",
+                description = "把两边的原始数据存到这个目录（HTTP 的 JSON、gRPC 的 protobuf），做测试样例用")
+        Path save;
+
+        @Override
+        public Integer call() throws IOException, InterruptedException {
+            require(latest >= 0 && latest <= 2000, "--latest 取值 0–2000");
+            require(random >= 0 && random <= 2000, "--random 取值 0–2000");
+            require(pauseMs >= 0 && pauseMs <= 60_000, "--pause-ms 取值 0–60000");
+            require(to == null || to >= from, "--to 不能小于 --from");
+            java.util.TreeSet<Long> picked = new java.util.TreeSet<>();
+            for (String item : blocks == null ? List.<String>of() : blocks) {
+                String[] ends = item.trim().split("-", -1);
+                require(ends.length <= 2, "--blocks 里的 '" + item + "' 看不懂，写成 88000000 或 88000010-88000019");
+                long a;
+                long b;
+                try {
+                    a = new BlockNumber().convert(ends[0].trim());
+                    b = ends.length == 2 ? new BlockNumber().convert(ends[1].trim()) : a;
+                } catch (CommandLine.TypeConversionException e) {
+                    throw new ParameterException(spec.commandLine(), "--blocks: " + e.getMessage());
+                }
+                require(b >= a && b - a < 2000, "--blocks 的区间 '" + item + "' 要从小到大，且不超过 2000 个块");
+                for (long n = a; n <= b; n++) {
+                    picked.add(n);
+                }
+            }
+            require(!picked.isEmpty() || latest > 0 || random > 0, "至少给一个 --blocks、--latest 或 --random");
+            AppConfig config = loadConfig();
+            try (HttpTronNodeClient http = NodeClientFactory.http(config);
+                 GrpcTronNodeClient grpc = NodeClientFactory.grpc(config)) {
+                CompareSourcesCommand cmd = new CompareSourcesCommand(http, grpc, out(), save,
+                        java.time.Duration.ofMillis(pauseMs));
+                long head = (latest > 0 || random > 0) ? cmd.latestCommonBlock() : -1;
+                for (long n = Math.max(0, head - latest + 1); latest > 0 && n <= head; n++) {
+                    picked.add(n);
+                }
+                if (random > 0) {
+                    long hi = to == null ? head : Math.min(to, head);
+                    require(hi >= from, "随机块的范围是空的：--from " + from + " 大于上界 " + hi);
+                    java.util.Random rnd = new java.util.Random(seed);
+                    for (int i = 0; i < random; i++) {
+                        picked.add(from + (long) (rnd.nextDouble() * (hi - from + 1)));
+                    }
+                }
+                require(picked.size() <= 2000, "一次最多比 2000 个块，现在是 " + picked.size());
+                return cmd.run(List.copyOf(picked)) ? 0 : 1;
             }
         }
     }
