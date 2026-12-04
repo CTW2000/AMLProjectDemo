@@ -294,6 +294,57 @@ class GrpcJsonTest {
     }
 
     @Test
+    void stakeV1ContractsAndTheirReceiptFieldsLookLikeTheHttpJson() throws IOException {
+        // 解析版本 3：老式质押。resource 是 BANDWIDTH（枚举第 0 个、默认值）时节点不打印，解析器按 BANDWIDTH 补
+        var freeze = BalanceContract.FreezeBalanceContract.newBuilder().setOwnerAddress(OWNER)
+                .setFrozenBalance(5_000_000).setFrozenDuration(3).setReceiverAddress(TO).build();
+        ObjectNode o = GrpcJson.transaction(tx(ContractType.FreezeBalanceContract, freeze, 0), TXID);
+        assertEquals(json("""
+                {"owner_address":"41aa00000000000000000000000000000000000001","frozen_balance":5000000,
+                 "frozen_duration":3,"receiver_address":"41bb00000000000000000000000000000000000002"}""").toString(),
+                o.at("/raw_data/contract/0/parameter/value").toString());
+        assertEquals(new com.amlproject.tron.node.model.contract.FreezeBalanceContract(
+                        "41aa00000000000000000000000000000000000001", 5_000_000, 3, "BANDWIDTH",
+                        "41bb00000000000000000000000000000000000002"),
+                HttpJsonParser.parseTransaction(o, 0).contract());
+        // ENERGY 才打印，按编号排在 frozen_duration(3) 和 receiver_address(15) 之间
+        var energy = freeze.toBuilder().setResource(org.tron.protos.contract.Common.ResourceCode.ENERGY).build();
+        List<String> names = new java.util.ArrayList<>();
+        GrpcJson.transaction(tx(ContractType.FreezeBalanceContract, energy, 0), TXID)
+                .at("/raw_data/contract/0/parameter/value").fieldNames().forEachRemaining(names::add);
+        assertEquals(List.of("owner_address", "frozen_balance", "frozen_duration", "resource", "receiver_address"),
+                names);
+        var unfreeze = BalanceContract.UnfreezeBalanceContract.newBuilder().setOwnerAddress(OWNER)
+                .setResource(org.tron.protos.contract.Common.ResourceCode.ENERGY).setReceiverAddress(TO).build();
+        assertEquals(new com.amlproject.tron.node.model.contract.UnfreezeBalanceContract(
+                        "41aa00000000000000000000000000000000000001", "ENERGY",
+                        "41bb00000000000000000000000000000000000002"),
+                HttpJsonParser.parseTransaction(GrpcJson.transaction(
+                        tx(ContractType.UnfreezeBalanceContract, unfreeze, 0), TXID), 0).contract());
+
+        // 回执：unfreeze_amount 进「特有字段」；合约代执行的代理靠内部交易的 note，rejected 的要跳过
+        Protocol.TransactionInfo info = Protocol.TransactionInfo.newBuilder().setId(TXID).setBlockNumber(9)
+                .setUnfreezeAmount(7_000_000)
+                .addInternalTransactions(Protocol.InternalTransaction.newBuilder()
+                        .setHash(bytes("22".repeat(32))).setCallerAddress(OWNER).setTransferToAddress(TO)
+                        .addCallValueInfo(Protocol.InternalTransaction.CallValueInfo.newBuilder().setCallValue(5))
+                        .setNote(ByteString.copyFromUtf8("unfreezeFor")).setRejected(true))
+                .build();
+        JsonNode a = GrpcJson.transactionInfos(TransactionInfoList.newBuilder().addTransactionInfo(info).build());
+        assertEquals(json("""
+                [{"id":"%s","blockNumber":9,"unfreeze_amount":7000000,
+                  "internal_transactions":[{"hash":"%s","caller_address":"41aa00000000000000000000000000000000000001",
+                    "transferTo_address":"41bb00000000000000000000000000000000000002",
+                    "callValueInfo":[{"callValue":5}],"note":"%s","rejected":true}]}]
+                """.formatted("11".repeat(32), "22".repeat(32),
+                HEX.formatHex("unfreezeFor".getBytes(java.nio.charset.StandardCharsets.UTF_8)))).toString(), a.toString());
+        TransactionInfo parsed = HttpJsonParser.parseTransactionInfos(a).get(0);
+        assertEquals("{\"unfreeze_amount\":7000000}", parsed.extraFieldsJson());
+        assertEquals("unfreezeFor", parsed.internalTransactions().get(0).note());
+        assertTrue(parsed.internalTransactions().get(0).rejected());
+    }
+
+    @Test
     void numbersBeyondIntAreLongNodesLikeJacksonReadsThem() throws IOException {
         Protocol.TransactionInfo info = Protocol.TransactionInfo.newBuilder().setFee(3_000_000_000L)
                 .setBlockNumber(1).build();
