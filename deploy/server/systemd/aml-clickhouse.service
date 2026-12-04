@@ -1,0 +1,21 @@
+# AML 数据层的 ClickHouse（aml 账号的用户级服务）。
+# 开机自动启动靠 aml 的 linger；查看：systemctl --user status aml-clickhouse
+[Unit]
+Description=ClickHouse for the AML data layer (account aml)
+Documentation=https://github.com/CTW2000/AMLProjectDemo/tree/main/deploy/server
+
+[Service]
+Type=simple
+ExecStart=%h/clickhouse/bin/clickhouse server --config-file=%h/clickhouse/config.xml
+Restart=on-failure
+RestartSec=10
+# 正常停止时给它足够时间把手上的写入做完
+TimeoutStopSec=300
+LimitNOFILE=262144
+# 读写硬盘用「空闲级」：TRON 节点（普通级）有读写排队时先给节点。
+# 这台机器的调度器 mq-deadline 支持读写优先级，空闲级的请求最多等 10 秒（prio_aging_expire）。
+IOSchedulingClass=idle
+Nice=10
+
+[Install]
+WantedBy=default.target
