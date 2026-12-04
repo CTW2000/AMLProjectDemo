@@ -33,7 +33,7 @@ import java.nio.charset.StandardCharsets;
  *   java -jar target/tron-collector.jar parse --block N --count 5 --show 3
  *   java -jar target/tron-collector.jar capture --scan 20      抓真实交易样例 + Tronscan 对照数据，存进测试目录
  *   java -jar target/tron-collector.jar coverage               实测数据源的回执、内部交易从哪个块开始有
- *   java -jar target/tron-collector.jar schema                 在 ClickHouse 里建库建表
+ *   java -jar target/tron-collector.jar schema                 在 ClickHouse 里建库，把表结构迁移到最新版本
  *   java -jar target/tron-collector.jar ingest --count 20      取最新 20 个固化块，解析后写进 ClickHouse
  *   java -jar target/tron-collector.jar rollup                 重算已写全的天的日汇总
  *   java -jar target/tron-collector.jar sync                   持续跟新块写库，空闲时按额度回填（阶段 3）
@@ -204,17 +204,26 @@ public final class App {
         }
     }
 
-    private static int runSchema(String[] args, PrintStream out) {
-        if (args.length > 1) {
-            throw new IllegalArgumentException("schema 不需要参数");
+    private static int runSchema(String[] args, PrintStream out) throws java.io.IOException {
+        boolean repair = args.length == 2 && "--repair".equals(args[1]);
+        if (args.length > 1 && !repair) {
+            throw new IllegalArgumentException("schema 只认 --repair 一个参数");
         }
         AppConfig config = AppConfig.load();
         out.println("配置: " + config.localFileStatus());
         try (ClickHouseClient ch = new ClickHouseClient(StoreConfig.clickHouse(config))) {
             out.println("ClickHouse: " + ch.describe());
-            int n = Schema.apply(ch);
-            out.println("✓ 执行了 " + n + " 条建库建表语句（已存在的不会动）");
-            return 0;
+            // Flyway 在 ClickHouse 上没有锁：拿写入锁，sync、ingest 在跑时不改表，两个 schema 也不会同时迁移
+            try (WriterLock lock = WriterLock.acquire(WriterLock.defaultDir(), ch.database())) {
+                if (repair) {
+                    int n = Schema.repair(ch);
+                    out.println("✓ 去掉了 " + n + " 条失败的迁移记录。再运行 schema，会重新执行这些版本");
+                    return 0;
+                }
+                int n = Schema.apply(ch);
+                out.println(n == 0 ? "✓ 表结构已是最新，没有要执行的版本" : "✓ 执行了 " + n + " 个表结构版本");
+                return 0;
+            }
         }
     }
 
@@ -327,7 +336,8 @@ public final class App {
                     --to <块号>      范围终点（默认最新固化块）
                     --points <数量>  先等距抽查几个位置（默认 20），再在「从没有到有」的两点之间二分
 
-                  schema             在 ClickHouse 里建库建表（已存在的不会动）
+                  schema             建库，把表结构迁移到最新版本（已执行的版本不会再执行）
+                  schema --repair    迁移失败、人工清理之后，去掉失败记录
                   ingest             取块、解析、写进 ClickHouse。已入库的块会跳过，可以放心重跑
                     --block <块号>   最后一个块（默认最新固化块）
                     --count <数量>   一共多少个块（默认 1，最多 10000，每个块 2 次请求）

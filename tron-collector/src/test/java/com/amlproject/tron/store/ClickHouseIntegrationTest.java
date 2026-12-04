@@ -98,10 +98,39 @@ class ClickHouseIntegrationTest {
                 + "请用 docker run ... -e TZ=Asia/Shanghai 重新起一个测试库");
     }
 
+    /** 建库时执行了第 1 版并记了下来；再迁移一次什么都不做。 */
     @Test
     void schemaCanBeAppliedAgain() {
-        assertEquals(13, Schema.apply(ch));
         assertTrue(Schema.exists(ch));
+        assertEquals(1, ch.queryLong("SELECT count() FROM " + ch.database()
+                + ".flyway_schema_history WHERE version = '1' AND success"));
+        assertEquals(0, Schema.apply(ch));
+        assertEquals(12, ch.queryLong("SELECT count() FROM system.tables WHERE database = '" + ch.database()
+                + "' AND name != 'flyway_schema_history'"), "10 张表 + 2 个物化视图");
+    }
+
+    /**
+     * ClickHouse 没有事务：一个版本中途失败时 Flyway 记下失败，之后拒绝迁移，直到人工清理后 repair。
+     * 这里用一个必定失败的第 2 版走一遍：失败 → 再迁移也被拒 → repair → 改好脚本后重新执行成功。
+     */
+    @Test
+    void aFailedMigrationBlocksFurtherMigrationsUntilRepaired() throws Exception {
+        java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("migrations");
+        try (java.io.InputStream v1 = Schema.class.getResourceAsStream("/db/migration/clickhouse/V1__init.sql")) {
+            java.nio.file.Files.copy(v1, dir.resolve("V1__init.sql"));
+        }
+        java.nio.file.Path v2 = dir.resolve("V2__add_note.sql");
+        java.nio.file.Files.writeString(v2, "ALTER TABLE ${db}.no_such_table ADD COLUMN note String DEFAULT '';\n");
+        String location = "filesystem:" + dir;
+        IllegalStateException failed = assertThrows(IllegalStateException.class, () -> Schema.apply(ch, location));
+        assertTrue(failed.getMessage().contains("no_such_table"), failed.getMessage());
+        IllegalStateException refused = assertThrows(IllegalStateException.class, () -> Schema.apply(ch, location));
+        assertTrue(refused.getMessage().contains("failed migration"), "失败过的版本挡住后面的迁移: " + refused.getMessage());
+        assertEquals(1, Schema.repair(ch, location));
+        java.nio.file.Files.writeString(v2, "ALTER TABLE ${db}.blocks ADD COLUMN IF NOT EXISTS note String DEFAULT '';\n");
+        assertEquals(1, Schema.apply(ch, location));
+        assertEquals(1, ch.queryLong("SELECT count() FROM system.columns WHERE database = '" + ch.database()
+                + "' AND table = 'blocks' AND name = 'note'"));
     }
 
     /** 程序写的字段和表的列一一对应：字段多了会报错（已设置），少了会被悄悄填默认值，所以要逐表核对。 */
@@ -156,6 +185,21 @@ class ClickHouseIntegrationTest {
         assertEquals(0, count("blocks"));
         ch.insert("blocks", List.of(row));
         assertEquals(1, count("blocks"), "同一行去掉问题字段就能写进去，说明上面是设置在起作用");
+    }
+
+    /**
+     * 26.x 的服务器默认把 INSERT 变成异步写入（实测：不显式关掉时，查询日志里出现 AsyncInsertFlush），
+     * 官方客户端也不替我们关。异步写入时「INSERT 返回成功」不代表已落盘，提交标记就不可靠了。
+     * 这里确认我们的写入都是同步的：日志里没有这个库的异步写入。25.8 默认就是同步，这条在 25.8 上恒过。
+     */
+    @Test
+    void insertsAreSynchronousEvenWhereTheServerDefaultIsAsync() {
+        new ClickHouseWriter(ch, "s").write(List.of(StoreFixtures.block(900, D, List.of())));
+        ch.execute("SYSTEM FLUSH LOGS");
+        assertTrue(ch.queryLong("SELECT count() FROM system.query_log WHERE query_kind = 'Insert' AND type = 'QueryFinish'"
+                + " AND has(databases, '" + ch.database() + "')") > 0, "应能在日志里找到这次写入");
+        assertEquals(0, ch.queryLong("SELECT count() FROM system.query_log WHERE query_kind = 'AsyncInsertFlush'"
+                + " AND has(databases, '" + ch.database() + "')"));
     }
 
     /** 同一批里同一个块出现两次：在查库之前就拒绝，什么都不写。 */

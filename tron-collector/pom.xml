@@ -24,6 +24,10 @@
         <slf4j.version>2.0.20</slf4j.version>
         <logback.version>1.5.38</logback.version>
         <junit.version>6.1.3</junit.version>
+        <clickhouse-java.version>0.11.3</clickhouse-java.version>
+        <flyway.version>13.12.2</flyway.version>
+        <!-- Flyway 的 ClickHouse 插件由社区维护，版本号自成一套；10.26.3 是对着 Flyway 13.12.2 编译的 -->
+        <flyway-clickhouse.version>10.26.3</flyway-clickhouse.version>
     </properties>
 
     <dependencies>
@@ -32,6 +36,31 @@
             <groupId>com.fasterxml.jackson.core</groupId>
             <artifactId>jackson-databind</artifactId>
             <version>${jackson.version}</version>
+        </dependency>
+
+        <!-- ClickHouse 官方 Java 客户端（HTTP 接口）。默认设置里有几项不合我们的写入规矩，在 ClickHouseClient 里改掉了 -->
+        <dependency>
+            <groupId>com.clickhouse</groupId>
+            <artifactId>client-v2</artifactId>
+            <version>${clickhouse-java.version}</version>
+        </dependency>
+
+        <!-- 表结构迁移：Flyway 按版本号执行 resources/db/migration/clickhouse 下的脚本，并在库里记下执行过哪些。
+             它走 JDBC，所以要 ClickHouse 的 JDBC 驱动；Flyway 认的驱动类在 clickhouse-jdbc 这个包里 -->
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-core</artifactId>
+            <version>${flyway.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-database-clickhouse</artifactId>
+            <version>${flyway-clickhouse.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>com.clickhouse</groupId>
+            <artifactId>clickhouse-jdbc</artifactId>
+            <version>${clickhouse-java.version}</version>
         </dependency>
 
         <!-- 日志：代码里用 SLF4J 接口，Logback 负责实际输出 -->
@@ -85,6 +114,10 @@
                             <transformers>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
                                     <mainClass>com.amlproject.tron.App</mainClass>
+                                    <manifestEntries>
+                                        <!-- ClickHouse 客户端带的 lz4 要加载本地库；JDK 25 起不声明就每次启动打印警告，以后的 JDK 会直接拦下 -->
+                                        <Enable-Native-Access>ALL-UNNAMED</Enable-Native-Access>
+                                    </manifestEntries>
                                 </transformer>
                                 <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
                             </transformers>

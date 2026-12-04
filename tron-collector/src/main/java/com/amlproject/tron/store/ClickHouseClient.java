@@ -1,33 +1,47 @@
 package com.amlproject.tron.store;
 
+import com.clickhouse.client.api.Client;
+import com.clickhouse.client.api.ServerException;
+import com.clickhouse.client.api.command.CommandResponse;
+import com.clickhouse.client.api.command.CommandSettings;
+import com.clickhouse.client.api.insert.InsertResponse;
+import com.clickhouse.client.api.insert.InsertSettings;
+import com.clickhouse.client.api.query.QueryResponse;
+import com.clickhouse.client.api.query.QuerySettings;
+import com.clickhouse.data.ClickHouseFormat;
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.MappingIterator;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.URI;
-import java.net.URLEncoder;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.regex.Pattern;
 
 /**
- * 最小的 ClickHouse HTTP 客户端：执行语句、查询、按 JSONEachRow 格式批量写入。
+ * 我们对 ClickHouse 的全部用法：执行语句、查询、按 JSONEachRow 格式批量写入。底层是官方 Java 客户端（client-v2），
+ * 这一层只做三件事：把我们依赖的设置固定下来、把结果读成 JSON、把各种失败统一成 {@link ClickHouseException}。
  *
- * <p>为什么不用官方 Java 客户端：官方客户端底层也是这个 HTTP 接口；我们已经有 JDK HttpClient 和 Jackson，
- * 自己写不到 200 行，依赖少、出错时看得懂。代价是压缩、连接池调优、二进制格式这些没有，按块写入的量用不上。
+ * <p>官方客户端有几个默认值不合我们的写入规矩，在这里改掉了（实测见文档「依赖与表结构迁移」）：
+ * <ul>
+ *   <li><b>不自动重发</b>（{@code setMaxRetries(0)}）。默认在「服务器已经写完、回应在路上丢了」时会自动再发 3 次，
+ *       实测一条 INSERT 写进了 4 份，客户端还是报失败。我们的重试在上一层，会先清残留再重写，不需要它代劳。</li>
+ *   <li><b>读超时</b>设成配置里的请求超时。默认是 0，即永远等下去。</li>
+ *   <li><b>不压缩返回结果</b>。库在本机或内网，结果都很小；压缩要加载 lz4 的本地库，JDK 25 上每次启动会打印警告。</li>
+ * </ul>
  *
- * <p>每个请求都显式带上我们依赖的设置，不靠服务器默认值（默认值会随版本变：26.8 的 async_insert 默认是 1，
- * 24.8 是 0，实测见阶段 2 文档）：
+ * <p>每个请求都显式带上我们依赖的服务器设置，不靠服务器默认值（默认值会随版本变：26.x 的 async_insert 默认是 1，
+ * 实测不显式关掉时 INSERT 就成了异步写入）：
  * <ul>
  *   <li>{@code wait_end_of_query=1}：等语句完全执行完才回 HTTP 状态码。不加时，结果较大的查询可能先回 200、
  *       中途出错只写在正文里，按状态码判断成败会误判。</li>
@@ -41,7 +55,7 @@ import java.util.regex.Pattern;
  *       {@code insert_deduplicate=0}。所以第一次写入前查一次 system.settings，按服务器认识的那个来。</li>
  * </ul>
  *
- * <p>密码放在请求头 X-ClickHouse-Key，不进地址、不进任何异常信息和日志。
+ * <p>密码只交给官方客户端，放在请求头里，不进地址、不进任何异常信息和日志（实测密码错时的报错里没有密码）。
  *
  * <p>SQL 里的表名一律写成「库.表」，不靠连接上的默认库：建库语句执行时库还不存在。
  */
@@ -57,7 +71,8 @@ public final class ClickHouseClient implements AutoCloseable {
      * @param password       密码，可以为 null
      * @param database       数据库名，只允许字母、数字、下划线
      * @param connectTimeout 建立连接的超时
-     * @param requestTimeout 单个请求的超时（删除、汇总可能较慢，要留足）
+     * @param requestTimeout 等回应的超时（删除、汇总可能较慢，要留足）。服务器在语句执行完之前什么都不回，
+     *                       所以它也就是一条语句最多执行多久
      */
     public record Settings(String url, String user, String password, String database,
                            Duration connectTimeout, Duration requestTimeout) {
@@ -83,15 +98,31 @@ public final class ClickHouseClient implements AutoCloseable {
     }
 
     private final Settings settings;
-    private final HttpClient http;
+    private final Client client;
 
     public ClickHouseClient(Settings settings) {
         this.settings = settings;
-        this.http = HttpClient.newBuilder().connectTimeout(settings.connectTimeout()).build();
+        this.client = new Client.Builder()
+                .addEndpoint(settings.url())
+                .setUsername(settings.user())
+                .setPassword(settings.password() == null ? "" : settings.password())
+                .setConnectTimeout(settings.connectTimeout().toMillis(), ChronoUnit.MILLIS)
+                .setSocketTimeout(settings.requestTimeout().toMillis(), ChronoUnit.MILLIS)
+                .setMaxRetries(0)
+                .compressServerResponse(false)
+                .serverSetting("wait_end_of_query", "1")
+                .serverSetting("async_insert", "0")
+                .setClientName("tron-collector")
+                .build();
     }
 
     public String database() {
         return settings.database();
+    }
+
+    /** 连接参数，给 {@link Schema} 建 Flyway 的连接用。 */
+    Settings settings() {
+        return settings;
     }
 
     /** 一句话描述连到哪里，打印用（不含密码）。 */
@@ -101,28 +132,36 @@ public final class ClickHouseClient implements AutoCloseable {
 
     /** 执行不返回数据的语句（建表、删除等）。 */
     public void execute(String sql) {
-        send(sql.getBytes(StandardCharsets.UTF_8), Map.of());
+        command(sql, new CommandSettings());
     }
 
     /** 执行轻量删除，等删除在所有副本上完成才返回（之后的写入不会被这次删除误删）。 */
     public void delete(String sql) {
-        send(sql.getBytes(StandardCharsets.UTF_8), Map.of("lightweight_deletes_sync", "2"));
+        CommandSettings s = new CommandSettings();
+        s.serverSetting("lightweight_deletes_sync", "2");
+        command(sql, s);
     }
 
-    /** 查询，每行一个 JSON 对象。注意 UInt64 等大整数在 JSON 里是字符串，用 asLong() 读。 */
+    /** 查询，每行一个 JSON 对象。UInt64 等大整数可能是数字也可能是字符串，统一用 asLong() 读。 */
     public List<JsonNode> query(String sql) {
-        String body = send((sql + "\nFORMAT JSONEachRow").getBytes(StandardCharsets.UTF_8), Map.of());
-        List<JsonNode> rows = new ArrayList<>();
-        for (String line : body.split("\n")) {
-            if (!line.isBlank()) {
-                try {
-                    rows.add(MAPPER.readTree(line));
-                } catch (IOException e) {
-                    throw new ClickHouseException("ClickHouse 返回的不是 JSON: " + truncate(line), 0, e);
-                }
+        QuerySettings s = new QuerySettings().setFormat(ClickHouseFormat.JSONEachRow);
+        try (QueryResponse resp = await(client.query(sql, s));
+             MappingIterator<JsonNode> it = MAPPER.readerFor(JsonNode.class).readValues(resp.getInputStream())) {
+            List<JsonNode> rows = new ArrayList<>();
+            while (it.hasNext()) {
+                rows.add(it.next());
             }
+            return rows;
+        } catch (IOException e) {
+            throw new ClickHouseException("读 ClickHouse 返回的数据失败: " + e.getMessage(), 0, e);
+        } catch (ClickHouseException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw translate(e);
+        } catch (Exception e) {
+            // QueryResponse.close() 声明了 throws Exception
+            throw new ClickHouseException("关闭 ClickHouse 查询结果失败: " + e, 0, e);
         }
-        return rows;
     }
 
     /** 查一个数，查不到时返回 0。 */
@@ -152,12 +191,18 @@ public final class ClickHouseClient implements AutoCloseable {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-        Map<String, String> params = new LinkedHashMap<>();
-        params.put("query", "INSERT INTO " + settings.database() + "." + table + " FORMAT JSONEachRow");
-        params.put("input_format_skip_unknown_fields", "0");
-        params.put("input_format_null_as_default", "0");
-        params.putAll(noInsertDeduplication());
-        send(body.toByteArray(), params);
+        InsertSettings s = new InsertSettings();
+        s.serverSetting("input_format_skip_unknown_fields", "0");
+        s.serverSetting("input_format_null_as_default", "0");
+        noInsertDeduplication().forEach(s::serverSetting);
+        try (InsertResponse ignored = await(client.insert(settings.database() + "." + table,
+                new ByteArrayInputStream(body.toByteArray()), ClickHouseFormat.JSONEachRow, s))) {
+            // 成功：回应里没有我们要的东西
+        } catch (ClickHouseException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw translate(e);
+        }
     }
 
     /** 关掉 INSERT 去重的设置，第一次写入时按服务器版本定下来（见类注释）。多线程同时第一次写入时可能多查一次，结果一样。 */
@@ -179,48 +224,47 @@ public final class ClickHouseClient implements AutoCloseable {
         }
     }
 
-    private String send(byte[] body, Map<String, String> extraParams) {
-        Map<String, String> params = new LinkedHashMap<>();
-        params.put("wait_end_of_query", "1");
-        params.put("async_insert", "0");
-        params.putAll(extraParams);
-        StringBuilder url = new StringBuilder(settings.url()).append('/');
-        char sep = '?';
-        for (Map.Entry<String, String> e : params.entrySet()) {
-            url.append(sep).append(e.getKey()).append('=').append(URLEncoder.encode(e.getValue(), StandardCharsets.UTF_8));
-            sep = '&';
+    private void command(String sql, CommandSettings s) {
+        try (CommandResponse ignored = await(client.execute(sql, s))) {
+            // 成功：语句不返回数据
+        } catch (ClickHouseException e) {
+            throw e;
+        } catch (RuntimeException e) {
+            throw translate(e);
+        } catch (Exception e) {
+            throw new ClickHouseException("关闭 ClickHouse 回应失败: " + e, 0, e);
         }
-        HttpRequest.Builder req = HttpRequest.newBuilder(URI.create(url.toString()))
-                .timeout(settings.requestTimeout())
-                .header("X-ClickHouse-User", settings.user())
-                .POST(HttpRequest.BodyPublishers.ofByteArray(body));
-        if (settings.password() != null && !settings.password().isEmpty()) {
-            req.header("X-ClickHouse-Key", settings.password());
-        }
-        HttpResponse<String> resp;
+    }
+
+    /** 等官方客户端的结果。它默认在调用线程里同步执行，这里拿到的已是做完的结果或异常。 */
+    private <T> T await(CompletableFuture<T> f) {
         try {
-            resp = http.send(req.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-        } catch (IOException e) {
-            throw new ClickHouseException("连不上 ClickHouse（" + settings.url() + "）: " + e, 0, e);
+            return f.get();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new ClickHouseException("等待 ClickHouse 时被中断", 0, e);
+        } catch (ExecutionException e) {
+            throw translate(e.getCause());
         }
-        if (resp.statusCode() != 200) {
-            int code = resp.headers().firstValue("X-ClickHouse-Exception-Code").map(ClickHouseClient::parseIntOrZero)
-                    .orElse(0);
-            throw new ClickHouseException("ClickHouse 返回 HTTP " + resp.statusCode()
-                    + (code == 0 ? "" : "（错误码 " + code + "）") + ": " + truncate(resp.body()), code);
-        }
-        return resp.body();
     }
 
-    private static int parseIntOrZero(String s) {
-        try {
-            return Integer.parseInt(s.trim());
-        } catch (NumberFormatException e) {
-            return 0;
+    /**
+     * 把官方客户端的各种失败统一成 {@link ClickHouseException}：服务器报错带上错误码，连不上、超时等没有错误码（0）。
+     * 不是官方客户端抛的异常（我们自己的 bug）原样抛出，不当成「库暂时不可用」。
+     */
+    private RuntimeException translate(Throwable t) {
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            if (c instanceof ServerException se) {
+                return new ClickHouseException("ClickHouse 报错（错误码 " + se.getCode() + "）: "
+                        + truncate(String.valueOf(se.getMessage())), se.getCode(), se);
+            }
         }
+        for (Throwable c = t; c != null; c = c.getCause()) {
+            if (c instanceof com.clickhouse.client.api.ClickHouseException || c instanceof IOException) {
+                return new ClickHouseException("连不上 ClickHouse（" + settings.url() + "）或等回应超时: " + c, 0, t);
+            }
+        }
+        return t instanceof RuntimeException re ? re : new IllegalStateException(t);
     }
 
     private static String truncate(String s) {
@@ -230,6 +274,6 @@ public final class ClickHouseClient implements AutoCloseable {
 
     @Override
     public void close() {
-        http.close();
+        client.close();
     }
 }

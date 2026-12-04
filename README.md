@@ -46,7 +46,7 @@ java -jar target/tron-collector.jar parse                     # 解析最新固�
 ```bash
 docker run -d --name ch -p 8123:8123 -e CLICKHOUSE_PASSWORD=<密码> -e TZ=Asia/Shanghai clickhouse/clickhouse-server:26.8
 # 在 config/local.properties 里填 clickhouse.password=<密码>
-java -jar target/tron-collector.jar schema                    # 建库建表（重复执行没有副作用）
+java -jar target/tron-collector.jar schema                    # 建库，把表结构迁移到最新版本（重复执行没有副作用）
 java -jar target/tron-collector.jar ingest --count 20         # 取最新 20 个固化块写进去（每块 2 次节点请求）
 java -jar target/tron-collector.jar rollup                    # 重算已写全的天的日汇总
 ```
@@ -64,6 +64,14 @@ java -jar target/tron-collector.jar sync --backfill-from 88000000     # 同时�
 `CLICKHOUSE_URL=http://localhost:8123 CLICKHOUSE_PASSWORD=<密码> mvn test`
 测试用的 ClickHouse 不能是 UTC 时区（上面命令里的 `TZ=Asia/Shanghai`），否则「按 UTC 切天」写错了也测不出来，
 有一条测试会直接失败提醒。
+
+改表结构用 Flyway：在 `tron-collector/src/main/resources/db/migration/clickhouse/` 下加新文件
+`V2__说明.sql`、`V3__…`，再运行 `schema`。执行过的版本记在库里的 `flyway_schema_history` 表。ClickHouse 没有事务，
+Flyway 在 ClickHouse 上也没有锁，所以要守几条规矩（第一条 Flyway 自己会拦，第二条 `SchemaTest` 会检查）：
+- 已经执行过的文件不要改（改了 `schema` 会报校验错误），要改就写新版本；
+- 新文件一个只放一条语句，尽量写成能重复执行的（`ADD COLUMN IF NOT EXISTS` 等）；
+- 只用 `schema` 命令迁移，它会先拿写入锁，sync、ingest 在跑时会被拒绝；
+- 某个版本执行失败时，先人工清掉它做了一半的改动，再 `schema --repair` 去掉失败记录，然后重新 `schema`。
 
 入库后直接查 transfers、address_transfers 等明细表时，只看 blocks 里有的块：写到一半失败的块，
 明细可能已经在表里、但还没提交（下次写同一段块时会被清掉）。

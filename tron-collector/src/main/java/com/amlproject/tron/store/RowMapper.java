@@ -40,7 +40,7 @@ final class RowMapper {
             "account_events", "usdt_blacklist_events", "unparsed_logs");
 
     /**
-     * 程序直接写的每张表的排序键（列名，顺序同 schema.sql 的 ORDER BY）。写入前按它查重；
+     * 程序直接写的每张表的排序键（列名，顺序同迁移脚本 V1__init.sql 的 ORDER BY）。写入前按它查重；
      * 连库测试拿它和 system.tables.sorting_key 逐表比对，改了表的排序键忘了改这里会变红。
      * address_transfers 不在这里：它由物化视图从 transfers 生成，键是 transfers 的键加地址和方向。
      */

@@ -1,6 +1,13 @@
 -- ============================================================================
--- 第一层数据表（阶段 2）。schema 命令按顺序执行本文件，每条语句都是 IF NOT EXISTS，重复执行没有副作用。
--- ${db} 会被替换成配置里的库名（clickhouse.database，默认 tron）。
+-- 第一层数据表（阶段 2），表结构的第 1 版。schema 命令用 Flyway 执行：库由 Flyway 建，执行过的版本记在
+-- 库里的 flyway_schema_history 表，已执行的版本不会再执行。${db} 会被替换成配置里的库名（clickhouse.database，默认 tron）。
+--
+-- 以后改表结构的规矩（ClickHouse 没有事务，Flyway 在 ClickHouse 上也没有锁，实测见文档）：
+--   * 不要改已经执行过的版本文件（Flyway 会校验内容，改了就拒绝启动），改表写新文件 V2__说明.sql、V3__…
+--   * 一个新文件只放一条语句。两条语句时第二条失败，第一条的改动会留在库里，要人工清掉再 schema --repair。
+--   * 尽量写成能重复执行的（ADD COLUMN IF NOT EXISTS 等）。
+--   * 只用 schema 命令迁移，它会先拿写入锁：sync、ingest 在跑时不会同时改表。
+--   * 本文件是例外：全是 CREATE … IF NOT EXISTS，中途失败后清掉失败记录重跑也不会出错。
 --
 -- 写入纪律（详见 store/ClickHouseWriter.java）：
 --   1. 一个块的明细（transactions、transfers 及其地址视角、4 张关系表、unparsed_logs）全部写完，
@@ -22,8 +29,6 @@
 --   * 这些表都是单机 MergeTree，没有「插入去重」。以后换成 Replicated* 引擎时，必须同时设
 --     replicated_deduplication_window = 0，否则「删掉残留再重写」时内容相同的重写会被当成重复而丢弃（实测见文档）。
 -- ============================================================================
-
-CREATE DATABASE IF NOT EXISTS ${db};
 
 -- 一行 = 一个已完整写入的块。最后写，是整个块的提交标记。
 CREATE TABLE IF NOT EXISTS ${db}.blocks
