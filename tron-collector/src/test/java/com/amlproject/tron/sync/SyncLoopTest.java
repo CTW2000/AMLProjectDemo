@@ -149,7 +149,7 @@ class SyncLoopTest {
 
         SyncLoop.Result r = run(settings(), Duration.ofMinutes(1));
 
-        assertEquals(1, r.exitCode());
+        assertEquals(1, r.exitCode(), "暂时性的：退出码 1，systemd 过一会儿再拉起");
         assertTrue(r.reason().contains("启动时节点出错") && r.reason().contains("看不懂"), r.reason());
         assertTrue(sink.committed.isEmpty());
     }
@@ -200,7 +200,7 @@ class SyncLoopTest {
 
         SyncLoop.Result r = run(settings(), Duration.ofHours(1));
 
-        assertEquals(1, r.exitCode());
+        assertEquals(1, r.exitCode(), "暂时性的：库修好后 systemd 拉起来接着写");
         assertTrue(r.reason().contains("写库连续 10 次失败"), r.reason());
         assertTrue(sink.committed.isEmpty());
     }
@@ -720,7 +720,7 @@ class SyncLoopTest {
 
         SyncLoop.Result r = run(with(settings(), 0, -1, 50), Duration.ofHours(1));
 
-        assertEquals(1, r.exitCode());
+        assertEquals(3, r.exitCode(), "继续写会写坏数据：退出码 3，systemd 不再拉起，等人看");
         assertTrue(r.reason().contains("连续 50 个块"), r.reason());
         assertTrue(r.reason().contains(String.format("%,d", HEIGHT + 20)), "报出从哪块开始: " + r.reason());
         assertTrue(sink.committed.last() < HEIGHT + 80, "发现后马上停");
@@ -766,7 +766,7 @@ class SyncLoopTest {
 
         SyncLoop.Result r = run(with(settings(), 0, 1234, 0), Duration.ofMinutes(5));
 
-        assertEquals(1, r.exitCode());
+        assertEquals(3, r.exitCode(), "继续写会写坏数据：退出码 3，等人看");
         assertTrue(r.reason().contains("一条内部交易都没有"), r.reason());
         assertTrue(sink.committed.isEmpty());
     }
@@ -814,7 +814,7 @@ class SyncLoopTest {
     void canaryAboveTheChainHeadIsAConfigError() {
         SyncLoop.Result r = run(with(settings(), 0, HEIGHT + 1_000, 0), Duration.ofMinutes(1));
 
-        assertEquals(1, r.exitCode(), output());
+        assertEquals(3, r.exitCode(), "配置错误重启也没用：退出码 3: " + output());
         assertTrue(r.reason().contains("配置错误"), r.reason());
     }
 
@@ -824,7 +824,7 @@ class SyncLoopTest {
 
         SyncLoop.Result r = run(with(settings(), 0, 1234, 0), Duration.ofMinutes(1));
 
-        assertEquals(1, r.exitCode());
+        assertEquals(3, r.exitCode(), "配置错误重启也没用：退出码 3");
         assertTrue(r.reason().contains("配置错误"), r.reason());
     }
 

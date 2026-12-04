@@ -69,7 +69,15 @@ public final class SyncLoop {
      */
     static final int BACKFILL_FAILED_BATCH_LIMIT = 5;
 
-    /** @param exitCode 0 = 正常停下（到时间或收到停止信号），1 = 出了问题要人看 */
+    /** 暂时性的问题（节点或库暂时连不上、写库重试用完、没想到的程序错误）：过一会儿重启接着跑就好，不会写出错的数据。 */
+    public static final int EXIT_RETRY = 1;
+    /**
+     * 要人看：继续写会写出错的数据（数据源不记内部交易了），或者配置错了重启也没用。
+     * 服务器上 systemd 对这个退出码不自动重启（RestartPreventExitStatus=3），免得每次重启再写一段坏数据才又报警。
+     */
+    public static final int EXIT_NEEDS_HUMAN = 3;
+
+    /** @param exitCode 0 = 正常停下（到时间或收到停止信号），{@link #EXIT_RETRY}，{@link #EXIT_NEEDS_HUMAN} */
     public record Result(int exitCode, String reason) {
     }
 
@@ -204,18 +212,19 @@ public final class SyncLoop {
             }
             return finish(0, "收到停止信号");
         } catch (SyncStoppedException e) {
-            return finish(1, e.getMessage());
+            return finish(e.exitCode(), e.getMessage());
         } catch (NodeException e) {
             // 只会来自启动阶段：运行中的节点错误跟块、回填各自处理
-            return finish(1, "启动时节点出错（检查节点地址、Key、网络）：" + e.getMessage());
+            return finish(EXIT_RETRY, "启动时节点出错（检查节点地址、Key、网络）：" + e.getMessage());
         } catch (StoreUnavailableException e) {
-            return finish(1, "库连不上：" + e.getMessage());
+            return finish(EXIT_RETRY, "库连不上：" + e.getMessage());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return finish(1, "被中断");
+            return finish(EXIT_RETRY, "被中断");
         } catch (RuntimeException e) {
             e.printStackTrace(out);
-            return finish(1, "意外错误（数据或程序问题），需要人看：" + e);
+            // 没想到的错误按暂时性的算：提交记录最后写，这批没写完的块不会被当成写好了，重启只是从这块重来
+            return finish(EXIT_RETRY, "意外错误（数据或程序问题），需要人看：" + e);
         }
     }
 
@@ -699,13 +708,13 @@ public final class SyncLoop {
                 return;
             } catch (StoreUnavailableException e) {
                 if (attempt >= s.storeMaxAttempts()) {
-                    throw new SyncStoppedException("写库连续 " + attempt + " 次失败，停下：" + e.getMessage()
+                    throw SyncStoppedException.retryLater("写库连续 " + attempt + " 次失败，停下：" + e.getMessage()
                             + "。这批没写进去，修好库后重新启动会从这里接着写", e);
                 }
                 say(String.format("写库失败（第 %d 次），%d 秒后整批重写：%s", attempt, wait.toSeconds(), e.getMessage()));
                 sleepUnlessStopped(wait);
                 if (stopRequested) {
-                    throw new SyncStoppedException("收到停止信号时写库还在重试：这批没写进去，下次启动会重取");
+                    throw SyncStoppedException.stopRequested("收到停止信号时写库还在重试：这批没写进去，下次启动会重取");
                 }
                 wait = wait.multipliedBy(2).compareTo(MAX_STORE_BACKOFF) > 0 ? MAX_STORE_BACKOFF : wait.multipliedBy(2);
             }
@@ -815,7 +824,7 @@ public final class SyncLoop {
         } catch (RuntimeException e) {
             say("（打印进度失败：" + e + "）");
         }
-        say((code == 0 ? "sync 停止：" : "✗ sync 停止：") + reason);
+        say((code == 0 ? "sync 停止：" : code == EXIT_NEEDS_HUMAN ? "✗ sync 停止（退出码 3，要人看）：" : "✗ sync 停止：") + reason);
         return new Result(code, reason);
     }
 
