@@ -26,7 +26,8 @@ import java.util.OptionalLong;
  *       落后时一批一批不等待连着取，直到追上。</li>
  *   <li><b>回填</b>（空闲时）：在 [回填下界, 跟块起点) 里从新往旧找没提交的块，一批批补。回填下界是库里最小的块
  *       （或 --backfill-from，取小的），所以库里已有范围内的缺口（停机、追块上限、手动 ingest 留下的）一定会补上。
- *       每批先从令牌桶里拿够「1 + 块数」个令牌（每天最多 N 次请求），拿不够就等。</li>
+ *       每批先从令牌桶里拿够「1 + 块数」个令牌（每天最多 N 次请求），拿不够就等。
+ *       节点自己在追块时（最新固化块比现在晚超过 max-node-lag）不回填，让节点先追，见 {@link #nodeBehind}。</li>
  *   <li><b>检查</b>：每小时取一次金丝雀块的回执，确认数据源还在记内部交易；跟块、回填时顺手数内部交易，
  *       连续 N 块都没有就报警。</li>
  *   <li><b>日汇总</b>：每小时重算一次已经完整的 UTC 天。</li>
@@ -96,6 +97,10 @@ public final class SyncLoop {
     private long backfillBlocks;
     private String backfillState = "关闭";
     private final InternalTxWatch backfillWatch;
+    /** 上次轮询时，节点的最新固化块比现在晚多少毫秒；-1 = 不知道（还没问过，或者上次问出错了）。 */
+    private long nodeLagMs = -1;
+    private boolean pausedForNode;
+    private long pausedForNodeSince;
 
     // ---- 其他 ----
     private long started;
@@ -269,10 +274,12 @@ public final class SyncLoop {
         newPass(ticker.nanoTime());
         long size = tailStart - backfillFrom;
         long perDay = Math.max(1, blocksPerDay());
-        say(String.format("回填：[%,d, %,d)，共 %,d 块（下界是%s），只补里面没提交的块，从新往旧；%s", backfillFrom, tailStart,
+        say(String.format("回填：[%,d, %,d)，共 %,d 块（下界是%s），只补里面没提交的块，从新往旧；%s；%s", backfillFrom, tailStart,
                 size, s.backfillFromBlock() >= 0 && s.backfillFromBlock() == wanted ? " --backfill-from" : "库里最小的块",
                 budget.unlimited() ? "请求不限额" : String.format("每天最多 %,d 次请求（约 %,d 块；这段全缺的话要约 %,d 天）",
-                        s.backfillRequestsPerDay(), perDay, (size + perDay - 1) / perDay)));
+                        s.backfillRequestsPerDay(), perDay, (size + perDay - 1) / perDay),
+                s.backfillMaxNodeLag().isZero() ? "不看节点落后多少（sync.backfill.max-node-lag-ms = 0）"
+                        : "节点落后超过 " + human(s.backfillMaxNodeLag().toMillis()) + "时暂停，让节点先追块"));
     }
 
     private long blocksPerDay() {
@@ -290,9 +297,12 @@ public final class SyncLoop {
         try {
             latestBlock = client.latestSolidifiedBlock();
         } catch (NodeException e) {
+            nodeLagMs = -1;
             tailProblem(e);
             return true;
         }
+        // 本机时钟比块时间慢时会算出负数，当 0（节点不可能领先现在）
+        nodeLagMs = Math.max(0, ticker.currentTimeMillis() - latestBlock.timestampMs());
         long latest = latestBlock.number();
         latestSeen = Math.max(latestSeen, latest);
         if (latest < tailNext) {
@@ -377,7 +387,7 @@ public final class SyncLoop {
     // =====================================================================
 
     private boolean backfillReady(long now) {
-        if (plan == null || now - backfillResumeAt < 0) {
+        if (plan == null || now - backfillResumeAt < 0 || nodeBehind(now)) {
             return false;
         }
         if (pending == null) {
@@ -396,6 +406,51 @@ public final class SyncLoop {
             pending = r.get();
         }
         return budget.tryTake(cost(pending), now);
+    }
+
+    /**
+     * 节点追块优先：上次轮询时节点的最新固化块比现在晚超过上限，或者上次没问到（节点出错），就不回填；
+     * 回到上限的一半以内才继续。回填取的老块也是节点从它的硬盘上读出来的，节点落后时再加这份读压力，它追得更慢；
+     * 节点出错时不知道它怎么了，也先不加压。门槛一高一低，落后在上限附近来回晃时不会一会儿停一会儿开。
+     * 只在状态变化时打一行日志；暂停期间令牌桶最多攒一批，继续时不会连发。
+     */
+    private boolean nodeBehind(long now) {
+        long limit = s.backfillMaxNodeLag().toMillis();
+        if (limit == 0) {
+            return false;
+        }
+        boolean behind = nodeLagMs < 0 || nodeLagMs > (pausedForNode ? limit / 2 : limit);
+        if (behind && !pausedForNode) {
+            pausedForNode = true;
+            pausedForNodeSince = now;
+            say("回填暂停：" + nodeLagText() + "（上限 " + human(limit) + "，sync.backfill.max-node-lag-ms）。"
+                    + "节点追块优先，回到 " + human(limit / 2) + "以内再继续；跟新块照常");
+        } else if (!behind && pausedForNode) {
+            pausedForNode = false;
+            say("回填继续：节点落后回到 " + human(nodeLagMs) + "（暂停了 "
+                    + human(Duration.ofNanos(now - pausedForNodeSince).toMillis()) + "）");
+        }
+        return behind;
+    }
+
+    private String nodeLagText() {
+        return nodeLagMs < 0 ? "上次没问到节点的最新固化块，不知道它落后多少"
+                : "节点的最新固化块比现在晚 " + human(nodeLagMs);
+    }
+
+    /** 给人看的时长：10.0 天、3.5 小时、10 分钟、10 分 3 秒、40 秒。一小时以内到秒，免得「晚 10 分钟，超过上限 10 分钟」。 */
+    static String human(long ms) {
+        if (ms >= 86_400_000L) {
+            return String.format("%.1f 天", ms / 86_400_000.0);
+        }
+        if (ms >= 3_600_000L) {
+            return String.format("%.1f 小时", ms / 3_600_000.0);
+        }
+        long sec = ms / 1_000;
+        if (sec < 60) {
+            return sec + " 秒";
+        }
+        return sec % 60 == 0 ? sec / 60 + " 分钟" : sec / 60 + " 分 " + sec % 60 + " 秒";
     }
 
     /** 取一批块要几次请求：一个块用 getblockbynum，多个块用 getblockbylimitnext；再加每块一次回执。 */
@@ -606,6 +661,10 @@ public final class SyncLoop {
         }
         if (s.backfill()) {
             sb.append(String.format("\n   回填：%s，本次写了 %,d 块", backfillState, backfillBlocks));
+            if (plan != null && pausedForNode) {
+                sb.append("，暂停中（").append(nodeLagText()).append("，回到 ")
+                        .append(human(s.backfillMaxNodeLag().toMillis() / 2)).append("以内再继续）");
+            }
             if (plan != null) {
                 sb.append(String.format("，这一轮还剩约 %,d 块没扫", plan.remainingBlocks()));
             }

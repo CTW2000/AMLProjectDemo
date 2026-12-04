@@ -63,5 +63,10 @@ sync.tail.poll-interval-ms=300000
 sync.tail.batch-blocks=100
 ```
 
+回填（补历史）：节点和我们的库在同一块硬盘上，回填读老块会和节点追块抢硬盘。sync 自带保护：节点的最新固化块
+比现在晚超过 10 分钟就暂停回填，回到 5 分钟以内再继续（日志里有「回填暂停」「回填继续」，状态行写着暂停原因）。
+开回填要改 `sync.backfill.from-block` 和 `sync.backfill.requests-per-day` 并重启 aml-sync：先经用户和同事同意
+（老块的读压力在节点上），两个会话说好了再动，先短时间试跑、看 iostat 和节点落后，再定速度。
+
 注：连库测试里有两个是给测试环境用的（要求测试库不是 UTC 时区、用 system.query_log 做证据），
 在这份生产配置上会失败，属正常；程序本身只用到 system.settings 和 system.tables。

@@ -31,7 +31,7 @@ class SyncLoopTest {
     /** 测试默认：不回填、不查金丝雀块、不查内部交易，其他同正式默认值。 */
     private static SyncSettings settings() {
         return new SyncSettings(Duration.ofSeconds(3), 20, 28_800, false, -1, 20, 100_000, 0,
-                Duration.ofMinutes(5), -1, Duration.ofHours(1), 0, 10, Duration.ofSeconds(5),
+                Duration.ofMinutes(5), Duration.ofMinutes(10), -1, Duration.ofHours(1), 0, 10, Duration.ofSeconds(5),
                 Duration.ofMinutes(1), Duration.ofHours(1));
     }
 
@@ -43,7 +43,7 @@ class SyncLoopTest {
     private static SyncSettings with(SyncSettings s, long requestsPerDay, long canary, int silence) {
         return new SyncSettings(s.pollInterval(), s.tailBatchBlocks(), s.maxCatchUpBlocks(), s.backfill(),
                 s.backfillFromBlock(), s.backfillBatchBlocks(), s.sliceBlocks(), requestsPerDay, s.backfillRetryPause(),
-                canary, s.canaryInterval(), silence, s.storeMaxAttempts(), s.storeBackoff(), s.statusInterval(),
+                s.backfillMaxNodeLag(), canary, s.canaryInterval(), silence, s.storeMaxAttempts(), s.storeBackoff(), s.statusInterval(),
                 s.rollupInterval());
     }
 
@@ -486,6 +486,84 @@ class SyncLoopTest {
         assertTrue(o.contains("第 1 次），5 秒后"), o);
         assertTrue(o.contains("第 4 次），40 秒后"), o);
         assertTrue(o.contains("第 9 次），60 秒后"), "等待翻倍，最多 1 分钟: " + o);
+    }
+
+    // ------------------------------------------------------------------ 节点追块优先
+
+    private static SyncSettings maxNodeLag(SyncSettings s, Duration lag) {
+        return new SyncSettings(s.pollInterval(), s.tailBatchBlocks(), s.maxCatchUpBlocks(), s.backfill(),
+                s.backfillFromBlock(), s.backfillBatchBlocks(), s.sliceBlocks(), s.backfillRequestsPerDay(),
+                s.backfillRetryPause(), lag, s.canaryBlock(), s.canaryInterval(), s.silenceBlocks(),
+                s.storeMaxAttempts(), s.storeBackoff(), s.statusInterval(), s.rollupInterval());
+    }
+
+    @Test
+    void backfillSendsNothingWhileTheNodeIsDaysBehindButTheTailKeepsGoing() {
+        // 服务器上的节点现在就是这样：落后约 10 天，正在追
+        chain.behindBlocksAt = t -> 288_000;
+        long tip = HEIGHT - 288_000;
+        sink.commitRange(tip - 100, tip);
+        chain.isBackfill = n -> n >= 0 && n < tip - 100;
+
+        SyncLoop.Result r = run(with(backfill(tip - 2_000), 0, -1, 0), Duration.ofHours(1));
+
+        assertEquals(0, r.exitCode(), output());
+        assertEquals(0, chain.backfillRequests, "节点追块时回填一个请求都不发");
+        assertTrue(sink.committed.last() >= chain.latest() - 1, "跟块照常");
+        assertTrue(output().contains("回填暂停：节点的最新固化块比现在晚 10.0 天"), output());
+        String lastStatus = output().substring(output().lastIndexOf("回填："));
+        assertTrue(lastStatus.contains("暂停中"), "状态行要一直说回填在等节点: " + lastStatus);
+    }
+
+    @Test
+    void backfillPausesWhenTheNodeStallsAndResumesOnlyWhenItIsWellBack() {
+        // 0–20 分钟正常；20–60 分钟节点卡住不长块（落后涨到 40 分钟）；之后以 3 倍速追，第 80 分钟追平
+        chain.behindBlocksAt = t -> t < 1_200 ? 0 : t < 3_600 ? (t - 1_200) / 3 : Math.max(0, 800 - (t - 3_600) * 2 / 3);
+        chain.isBackfill = n -> n >= 0 && n < HEIGHT;
+        // 每天 8,640 次 = 每 210 秒一批：两小时补不完，整个过程回填都有活干
+        SyncSettings s = with(backfill(HEIGHT - 50_000), 8_640, -1, 0);
+
+        SyncLoop.Result r = run(s, Duration.ofHours(2));
+
+        assertEquals(0, r.exitCode(), output());
+        List<Long> t = chain.backfillRequestSeconds;
+        assertTrue(t.stream().anyMatch(x -> x < 1_200), "节点正常时照常回填");
+        // 第 1,800 秒落后超过 10 分钟；第 4,500 秒回到 10 分钟，第 4,650 秒回到 5 分钟（落后 100 块）
+        assertEquals(List.of(), t.stream().filter(x -> x > 1_810 && x < 4_650).toList(),
+                "落后超过 10 分钟就不发回填请求，回到 5 分钟以内才继续，不是一回到 10 分钟就继续: " + output());
+        assertTrue(t.stream().anyMatch(x -> x >= 4_650), "节点追上后接着回填");
+        assertTrue(output().contains("回填暂停") && output().contains("回填继续"), output());
+        assertEquals(List.of(), sink.writtenTwice());
+    }
+
+    @Test
+    void backfillAlsoWaitsWhenTheLastPollDidNotReachTheNode() {
+        chain.outageFrom = Duration.ofMinutes(10);
+        chain.outageUntil = Duration.ofMinutes(40);
+        chain.isBackfill = n -> n >= 0 && n < HEIGHT;
+        SyncSettings s = with(backfill(HEIGHT - 50_000), 8_640, -1, 0);
+
+        SyncLoop.Result r = run(s, Duration.ofHours(1));
+
+        assertEquals(0, r.exitCode(), output());
+        List<Long> t = chain.backfillRequestSeconds;
+        assertEquals(List.of(), t.stream().filter(x -> x > 605 && x < 2_400).toList(),
+                "节点没回答时不发回填请求，不往出故障的节点上加压: " + output());
+        assertTrue(t.stream().anyMatch(x -> x >= 2_400), "节点恢复后接着回填");
+        assertTrue(output().contains("不知道它落后多少"), output());
+    }
+
+    @Test
+    void aZeroLagLimitTurnsTheGuardOff() {
+        chain.behindBlocksAt = t -> 288_000;
+        long tip = HEIGHT - 288_000;
+        sink.commitRange(tip - 100, tip);
+        SyncSettings s = maxNodeLag(with(backfill(tip - 2_000), 0, -1, 0), Duration.ZERO);
+
+        run(s, Duration.ofMinutes(30));
+
+        assertEquals(List.of(), sink.gaps(tip - 2_000, tip), "关掉检查就照常回填");
+        assertFalse(output().contains("回填暂停"), output());
     }
 
     // ------------------------------------------------------------------ 内部交易检查

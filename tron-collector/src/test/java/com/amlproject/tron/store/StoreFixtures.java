@@ -1,6 +1,7 @@
 package com.amlproject.tron.store;
 
 import com.amlproject.tron.extract.AccountEvent;
+import com.amlproject.tron.extract.BlacklistEvent;
 import com.amlproject.tron.extract.BlockExtraction;
 import com.amlproject.tron.extract.BlockExtractor;
 import com.amlproject.tron.extract.ExtractionStats;
@@ -78,6 +79,11 @@ final class StoreFixtures {
 
     /** 一个合成块：只有转账，每笔转账一笔交易。 */
     static BlockExtraction block(long number, long timeMs, List<Transfer> transfers) {
+        return block(number, timeMs, transfers, List.of());
+    }
+
+    /** 一个合成块：转账和 USDT 黑名单事件，用到的每个交易序号一笔交易。 */
+    static BlockExtraction block(long number, long timeMs, List<Transfer> transfers, List<BlacklistEvent> blacklist) {
         List<TxSummary> txs = new ArrayList<>();
         for (Transfer t : transfers) {
             if (txs.stream().noneMatch(s -> s.txIndex() == t.txIndex())) {
@@ -85,8 +91,28 @@ final class StoreFixtures {
                         t.toAddress(), true, "SUCCESS", 0, 0, 0, 0, 0, null, null));
             }
         }
+        for (BlacklistEvent e : blacklist) {
+            if (txs.stream().noneMatch(s -> s.txIndex() == e.txIndex())) {
+                txs.add(new TxSummary(number, timeMs, e.txHash(), e.txIndex(), "TriggerSmartContract", A, C, true,
+                        "SUCCESS", 0, 0, 0, 0, 0, null, null));
+            }
+        }
+        txs.sort((x, y) -> Integer.compare(x.txIndex(), y.txIndex()));
         return new BlockExtraction(number, hash(number), hash(number - 1), timeMs, txs, transfers, List.of(),
-                List.of(), List.of(), List.of(), true, emptyStats());
+                List.of(), blacklist, List.of(), true, emptyStats());
+    }
+
+    /** 一笔 TRC20 转账，交易哈希由块号和交易序号决定（同一笔交易里的几条日志共用一个哈希）。 */
+    static Transfer trc20(long block, long timeMs, int txIndex, int logIndex, String token, String from, String to,
+                          long amount) {
+        return new Transfer(block, timeMs, hash(block * 1000 + txIndex), txIndex, logIndex, TransferType.TRC20, token,
+                from, to, BigInteger.valueOf(amount));
+    }
+
+    /** 一条「销毁黑名单地址的 USDT」事件。 */
+    static BlacklistEvent destroyed(long block, long timeMs, int txIndex, int logIndex, String address, long amount) {
+        return new BlacklistEvent(block, timeMs, hash(block * 1000 + txIndex), txIndex, logIndex,
+                BlacklistEvent.Kind.DESTROYED, address, BigInteger.valueOf(amount));
     }
 
     static Transfer trx(long block, long timeMs, int txIndex, String from, String to, BigInteger amount) {
@@ -111,8 +137,8 @@ final class StoreFixtures {
                 List.of(new ResourceDelegation(number, timeMs, tx1, 1, true, A, B, "ENERGY", 5_000_000, true, 100)),
                 List.of(new AccountEvent(number, timeMs, tx0, 0, AccountEvent.Kind.PERMISSION_UPDATE, A, A, List.of(B),
                         List.of(B, A), "{\"owner\":{}}")),
-                List.of(new com.amlproject.tron.extract.BlacklistEvent(number, timeMs, tx2, 2, 5,
-                        com.amlproject.tron.extract.BlacklistEvent.Kind.DESTROYED, B, BigInteger.valueOf(19_481_470_513L))),
+                List.of(new BlacklistEvent(number, timeMs, tx2, 2, 5,
+                        BlacklistEvent.Kind.DESTROYED, B, BigInteger.valueOf(19_481_470_513L))),
                 List.of(new UnparsedLog(number, timeMs, tx2, 2, 4, UnparsedLog.Reason.TRANSFER_4_TOPICS, C,
                         List.of("ddf252ad", "00", "01", "07"), "")),
                 true, emptyStats());

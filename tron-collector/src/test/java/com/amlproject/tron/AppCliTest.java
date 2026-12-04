@@ -1,5 +1,6 @@
 package com.amlproject.tron;
 
+import com.amlproject.tron.store.BalanceCommand;
 import com.amlproject.tron.store.ClickHouseException;
 import com.amlproject.tron.sync.SyncCommand;
 import org.junit.jupiter.api.Test;
@@ -13,6 +14,7 @@ import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.time.LocalDate;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -27,6 +29,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
  * 用 execute 跑的都是参数有错或只看帮助的情况；参数正确的只 parseArgs，不执行。
  */
 class AppCliTest {
+
+    static final String ADDRESS = "TYEwQzpP3pL756LJMw99ohEmV4ATDBy3j2";
 
     private record Run(int code, String out, String err) {
     }
@@ -63,7 +67,17 @@ class AppCliTest {
         for (String[] args : new String[][]{{"ingest", "--count", "0"}, {"ingest", "--batch", "101"},
                 {"parse", "--show", "-1"}, {"probe", "--scan", "201"}, {"capture", "--per-kind", "11"},
                 {"coverage", "--points", "1"}, {"coverage", "--from", "10", "--to", "10"}, {"rollup", "--max-days", "0"},
-                {"sync", "--max-minutes", "0"}, {"sync", "--no-backfill", "--backfill-from", "5"}}) {
+                {"sync", "--max-minutes", "0"}, {"sync", "--no-backfill", "--backfill-from", "5"},
+                {"balance"}, {"balance", "--address", "Tabc"},
+                {"balance", "--address", "TYEwQzpP3pL756LJMw99ohEmV4ATDBy3j3"},
+                {"balance", "--address", ADDRESS, "--at", "2026-12-01T00:00:00Z", "--block", "5"},
+                {"balance", "--address", ADDRESS, "--from", "2026-12-02"},
+                {"balance", "--address", ADDRESS, "--from", "2026-12-02", "--to", "2026-12-01"},
+                {"balance", "--address", ADDRESS, "--block", "5", "--to", "2026-12-01"},
+                {"balance", "--address", ADDRESS, "--token", "USDC"},
+                {"balance", "--check-destroyed", "--block", "5"},
+                {"balance", "--address", ADDRESS, "--at", "2026-12-01T08:00:00"},
+                {"balance", "--address", ADDRESS, "--at", "yesterday"}}) {
             Run r = run(args);
             assertEquals(2, r.code(), String.join(" ", args) + "\n" + r);
             assertFalse(r.out().contains("配置:"), String.join(" ", args) + "\n" + r);
@@ -122,6 +136,35 @@ class AppCliTest {
     }
 
     @Test
+    void balanceOptions() {
+        App.Balance at = parse("balance", "--address", ADDRESS, "--at", "2026-12-01T08:00:00+08:00");
+        BalanceCommand.Options o = at.options();
+        assertEquals(ADDRESS, o.address());
+        assertEquals(Instant.parse("2026-12-01T00:00:00Z"), o.at(), "带时区的时间换成 UTC 时刻");
+        assertNull(o.block());
+
+        BalanceCommand.Options block = ((App.Balance) parse("balance", "--address", ADDRESS, "--block", "88,460,767"))
+                .options();
+        assertEquals(88_460_767L, block.block());
+        assertNull(block.at());
+
+        BalanceCommand.Options daily = ((App.Balance) parse("balance", "--address", ADDRESS, "--token", "usdt",
+                "--from", "2026-11-01", "--to=2026-11-30")).options();
+        assertEquals(LocalDate.of(2026, 11, 1), daily.from());
+        assertEquals(LocalDate.of(2026, 11, 30), daily.to());
+
+        BalanceCommand.Options latest = ((App.Balance) parse("balance", "--address", ADDRESS)).options();
+        assertNull(latest.at());
+        assertNull(latest.block());
+        assertNull(latest.from());
+        assertFalse(latest.checkDestroyed());
+
+        BalanceCommand.Options check = ((App.Balance) parse("balance", "--check-destroyed")).options();
+        assertTrue(check.checkDestroyed());
+        assertNull(check.address());
+    }
+
+    @Test
     void misspelledRepeatedOrStrayArgumentsAreErrors() {
         for (String[] args : new String[][]{{"ingest", "--blok", "5"}, {"ingest", "--count", "1", "--count", "2"},
                 {"schema", "--repair", "now"}, {"sync", "--dry-run", "false"}, {"capture", "--out", "--all"},
@@ -146,7 +189,7 @@ class AppCliTest {
         Run top = run();
         assertEquals(0, top.code());
         for (String command : new String[]{"probe", "parse", "capture", "coverage", "schema", "ingest", "rollup",
-                "sync", "help"}) {
+                "sync", "balance", "help"}) {
             assertTrue(top.out().contains("  " + command + " "), "缺命令 " + command + "\n" + top.out());
         }
         assertEquals(top.out(), run("--help").out());

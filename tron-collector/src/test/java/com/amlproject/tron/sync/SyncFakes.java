@@ -23,6 +23,7 @@ import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
 import java.util.function.LongPredicate;
+import java.util.function.LongUnaryOperator;
 
 /** sync 测试用的假时钟、假链、假库。 */
 final class SyncFakes {
@@ -97,6 +98,8 @@ final class SyncFakes {
         /** 判断一个块号算不算「回填」，统计回填花的请求。 */
         LongPredicate isBackfill = n -> false;
         long backfillRequests;
+        /** 每次回填请求时，假链创建后过了几秒。 */
+        final List<Long> backfillRequestSeconds = new ArrayList<>();
 
         FakeChain(FakeTicker ticker, long heightAtStart) {
             this.ticker = ticker;
@@ -104,8 +107,15 @@ final class SyncFakes {
             this.startNanos = ticker.nanoTime();
         }
 
+        /**
+         * 节点落后多少块，参数是假链创建后过了几秒。块时间按块号算、不变，所以落后 N 块 = 最新固化块比现在早 3N 秒。
+         * 让它在一段时间里每秒多落后 1/3 块，就是「节点卡住不长块」；再减回来，就是追上来了。
+         */
+        LongUnaryOperator behindBlocksAt = seconds -> 0;
+
         long latest() {
-            return heightAtStart + (ticker.nanoTime() - startNanos) / 3_000_000_000L;
+            long since = ticker.nanoTime() - startNanos;
+            return heightAtStart + since / 3_000_000_000L - behindBlocksAt.applyAsLong(since / 1_000_000_000L);
         }
 
         /** 块时间的间隔：默认和真链一样 3 秒；测日汇总时调大，几百个块就能跨好几天。 */
@@ -147,6 +157,7 @@ final class SyncFakes {
             requests++;
             if (isBackfill.test(blockNumber)) {
                 backfillRequests++;
+                backfillRequestSeconds.add((ticker.nanoTime() - startNanos) / 1_000_000_000L);
             }
             if (failNext != null) {
                 RuntimeException e = failNext;

@@ -53,11 +53,24 @@ java -jar target/tron-collector.jar rollup                    # 重算已写全�
 ```
 
 持续同步（阶段 3）：一直跑，跟新块写库；空闲时按每日额度从新往旧补库里的缺口，每小时算日汇总。Ctrl-C 停。
+节点的最新固化块比现在晚超过 10 分钟（自建节点在追块，或者没问到节点）时回填自动暂停，回到 5 分钟以内再继续，
+跟新块照常（`sync.backfill.max-node-lag-ms`，0 = 不看）：回填读的老块也压在节点的硬盘上，节点追块优先。
 
 ```bash
 java -jar target/tron-collector.jar sync --dry-run --max-minutes 10   # 先试：只取数、解析，不写库
 java -jar target/tron-collector.jar sync                              # 正式跑：补库里已有范围内的缺口
 java -jar target/tron-collector.jar sync --backfill-from 88000000     # 同时往回补到这个块
+```
+
+按地址查 USDT 余额：只用库里的流水（转入 − 转出 − 被 Tether 销毁的黑名单资金，加上创建者的初始发行），
+从 USDT 上线的块 8,418,292 到要查的块缺一个就拒绝，不给猜出来的数。只读，可以和 sync 同时跑。
+
+```bash
+java -jar target/tron-collector.jar balance --address T…                                   # 库里最新的块
+java -jar target/tron-collector.jar balance --address T… --at 2026-12-01T08:00:00+08:00    # 某一刻（要带时区）
+java -jar target/tron-collector.jar balance --address T… --block 88,460,767                # 某个块执行完之后
+java -jar target/tron-collector.jar balance --address T… --from 2026-11-01 --to 2026-11-30 # 每天收盘（UTC）
+java -jar target/tron-collector.jar balance --check-destroyed      # 对账：每次销毁的金额 = 算出的销毁前余额
 ```
 
 连 ClickHouse 的测试默认跳过（会打印一段提示）；写入纪律只有它们在测，改了 store 包就要设置环境变量跑一次

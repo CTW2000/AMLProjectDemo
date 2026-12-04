@@ -18,6 +18,7 @@ import java.time.Duration;
  * @param sliceBlocks             回填找缺口时一次查多少块的提交记录
  * @param backfillRequestsPerDay  回填每天最多用多少次请求；0 = 不限（自建节点）
  * @param backfillRetryPause      一轮回填有失败的批时，等多久再扫下一轮
+ * @param backfillMaxNodeLag      节点的最新固化块比现在晚超过这么久就暂停回填，回到一半以内再继续；0 = 不检查
  * @param canaryBlock             金丝雀块：已知有内部交易的块，定期取它的回执确认数据源还在记；-1 = 不检查
  * @param canaryInterval          金丝雀块多久查一次
  * @param silenceBlocks           连续多少个块没有内部交易就报警；0 = 不检查
@@ -36,6 +37,7 @@ public record SyncSettings(
         int sliceBlocks,
         long backfillRequestsPerDay,
         Duration backfillRetryPause,
+        Duration backfillMaxNodeLag,
         long canaryBlock,
         Duration canaryInterval,
         int silenceBlocks,
@@ -61,6 +63,9 @@ public record SyncSettings(
             throw new IllegalArgumentException("sync.backfill.requests-per-day 不能是负数（0 = 不限）");
         }
         positive(backfillRetryPause, "sync.backfill.retry-pause-ms");
+        if (backfillMaxNodeLag == null || backfillMaxNodeLag.isNegative()) {
+            throw new IllegalArgumentException("sync.backfill.max-node-lag-ms 不能是负数（0 = 不检查）");
+        }
         if (canaryBlock < -1) {
             throw new IllegalArgumentException("sync.canary.block 只能是 -1（不检查）或块号");
         }
@@ -87,6 +92,7 @@ public record SyncSettings(
                 c.getInt("sync.backfill.slice-blocks"),
                 c.getLong("sync.backfill.requests-per-day"),
                 Duration.ofMillis(c.getLong("sync.backfill.retry-pause-ms")),
+                Duration.ofMillis(c.getLong("sync.backfill.max-node-lag-ms")),
                 c.getLong("sync.canary.block"),
                 Duration.ofMillis(c.getLong("sync.canary.interval-ms")),
                 c.getInt("sync.internal-tx.silence-blocks"),
@@ -99,7 +105,7 @@ public record SyncSettings(
     /** 命令行覆盖回填（--no-backfill、--backfill-from N）。 */
     public SyncSettings withBackfill(boolean on, long fromBlock) {
         return new SyncSettings(pollInterval, tailBatchBlocks, maxCatchUpBlocks, on, fromBlock,
-                backfillBatchBlocks, sliceBlocks, backfillRequestsPerDay, backfillRetryPause, canaryBlock,
+                backfillBatchBlocks, sliceBlocks, backfillRequestsPerDay, backfillRetryPause, backfillMaxNodeLag, canaryBlock,
                 canaryInterval, silenceBlocks, storeMaxAttempts, storeBackoff, statusInterval, rollupInterval);
     }
 
