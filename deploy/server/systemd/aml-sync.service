@@ -5,9 +5,9 @@ Description=AML data layer sync (local TRON node -> ClickHouse, account aml)
 Documentation=https://github.com/CTW2000/AMLProjectDemo/tree/main/deploy/server
 After=aml-clickhouse.service
 Wants=aml-clickhouse.service
-# 1 小时内失败重启超过 5 次就不再自动重启，等人看（例如内部交易报警会一直失败，不该无限重启）
-StartLimitIntervalSec=3600
-StartLimitBurst=5
+# 暂时性的失败（节点维护、开机时节点还没起来、ClickHouse 重启）一直每 2 分钟重试，不设次数上限；
+# 要人看的失败（退出码 3，见下面 RestartPreventExitStatus）不重试
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -22,6 +22,9 @@ SuccessExitStatus=143
 # 但 SIGTERM 不是 systemd 发的（例如有人 kill 或 pkill java），也要拉起来，不能因为「算成功」就一直停着。
 # systemctl stop/restart 发的不受影响：systemd 自己停的服务从不自动重启
 RestartForceExitStatus=143
+# 退出码 3 = 要人看：内部交易报警、金丝雀报警、金丝雀配置错了。继续写会把「没记」当成「没有」写进库，
+# 所以不自动拉起，服务停在 failed 等人。其他失败（退出码 1、2）不会写坏数据：提交记录最后写，重启只会重写同一批
+RestartPreventExitStatus=3
 Nice=10
 # 读写硬盘用空闲级，TRON 节点优先（sync 自己几乎不读写硬盘，主要是向节点和 ClickHouse 发请求）
 IOSchedulingClass=idle

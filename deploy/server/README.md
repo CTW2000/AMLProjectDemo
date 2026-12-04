@@ -14,7 +14,8 @@
 - `clickhouse/config.xml`：ClickHouse 配置模板。只监听 127.0.0.1；每次写入都先落盘（fsync）；不开 query_log、metric_log 等监控日志表（少写盘）；最多用 32 GiB 内存。
 - `systemd/aml-clickhouse.service`：用户级服务。读写硬盘用空闲级（idle），TRON 节点优先。
 - `systemd/aml-sync.service`：用户级服务，从本机节点（127.0.0.1:8090/8091，只读）取块写进 ClickHouse。
-  1 小时内失败重启超过 5 次就停下等人看（例如内部交易报警不该无限重启）。
+  暂时性的失败（节点维护、开机时节点还没起来、ClickHouse 重启）每 2 分钟重试，不设上限；
+  退出码 3（内部交易报警、金丝雀报警或配置错）不重试，服务停在 failed 等人看。正常停止的退出码 143 记成成功。
 - `systemd/aml-backup.service` + `aml-backup.timer`：每天 UTC 19:30（北京时间 3:30）左右跑 `04-backup.sh`；
   机器关着错过了，开机后补做。
 - 快照在 `/home/bcds/aml-data/clickhouse/shadow/snap_*`，和数据在同一块盘上：防误删、写错，防不了整块盘坏。
