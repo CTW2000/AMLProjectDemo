@@ -204,8 +204,16 @@ class SyncLoopTest {
         SyncLoop.Result r = run(settings(), Duration.ofMinutes(130));
 
         assertEquals(0, r.exitCode(), output());
-        assertEquals(2, sink.rollups, "第 60、120 分钟各一次");
+        assertEquals(3, sink.rollups, "启动时、第 60、120 分钟各一次");
         assertTrue(output().contains("日汇总重算失败"), output());
+    }
+
+    @Test
+    void theFirstRollupRunsRightAfterStartNotAnHourLater() {
+        run(settings(), Duration.ofMinutes(5));
+
+        // 服务器上每重启一次，日汇总就要多等一小时；一天重启两次，address_daily 就空了两个小时
+        assertEquals(1, sink.rollups, "启动后马上算一次，不用等满 rollup-interval");
     }
 
     // ------------------------------------------------------------------ 回填

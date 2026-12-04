@@ -30,7 +30,7 @@ import java.util.OptionalLong;
  *       节点自己在追块时（最新固化块比现在晚超过 max-node-lag）不回填，让节点先追，见 {@link #nodeBehind}。</li>
  *   <li><b>检查</b>：每小时取一次金丝雀块的回执，确认数据源还在记内部交易；跟块、回填时顺手数内部交易，
  *       连续 N 块都没有就报警。</li>
- *   <li><b>日汇总</b>：每小时重算一次已经完整的 UTC 天。</li>
+ *   <li><b>日汇总</b>：启动后马上、之后每小时重算一次已经完整的 UTC 天。</li>
  * </ol>
  *
  * <p>为什么跟块和回填不重叠：跟块只写 ≥ 跟块起点的块，回填只写 &lt; 跟块起点的块，同一个块不会有两个写入者。
@@ -204,7 +204,8 @@ public final class SyncLoop {
         say("数据源历史：" + coverage.describe());
         long now = ticker.nanoTime();
         nextStatusAt = now + s.statusInterval().toNanos();
-        nextRollupAt = now + s.rollupInterval().toNanos();
+        // 日汇总启动后马上算一次：等满一个间隔的话，每重启一次 address_daily 就晚一小时。只算没算过或变了的天，没有就很快
+        nextRollupAt = now;
         long latest = client.latestSolidifiedBlockNumber();
         latestSeen = latest;
         if (s.canaryBlock() >= 0) {
