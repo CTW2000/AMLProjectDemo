@@ -31,7 +31,7 @@ class SyncLoopTest {
     /** 测试默认：不回填、不查金丝雀块、不查内部交易，其他同正式默认值。 */
     private static SyncSettings settings() {
         return new SyncSettings(Duration.ofSeconds(3), 20, 28_800, false, -1, 20, 100_000, 0,
-                Duration.ofMinutes(5), Duration.ofMinutes(10), -1, Duration.ofHours(1), 0, 10, Duration.ofSeconds(5),
+                Duration.ofMinutes(5), Duration.ofMinutes(10), 0, "/proc/pressure/io", 1, -1, Duration.ofHours(1), 0, 10, Duration.ofSeconds(5),
                 Duration.ofMinutes(1), Duration.ofHours(1));
     }
 
@@ -43,12 +43,30 @@ class SyncLoopTest {
     private static SyncSettings with(SyncSettings s, long requestsPerDay, long canary, int silence) {
         return new SyncSettings(s.pollInterval(), s.tailBatchBlocks(), s.maxCatchUpBlocks(), s.backfill(),
                 s.backfillFromBlock(), s.backfillBatchBlocks(), s.sliceBlocks(), requestsPerDay, s.backfillRetryPause(),
-                s.backfillMaxNodeLag(), canary, s.canaryInterval(), silence, s.storeMaxAttempts(), s.storeBackoff(), s.statusInterval(),
+                s.backfillMaxNodeLag(), s.backfillMaxIoPressure(), s.ioPressureFile(), s.backfillParallelRequests(), canary, s.canaryInterval(), silence, s.storeMaxAttempts(), s.storeBackoff(), s.statusInterval(),
                 s.rollupInterval());
     }
 
+    /** 硬盘压力（PSI）。默认一读就失败：没开压力检查（max-io-pressure = 0）时根本不该去读。 */
+    private IoPressure io = () -> {
+        throw new AssertionError("max-io-pressure = 0 时不该读硬盘压力");
+    };
+
     private SyncLoop.Result run(SyncSettings s, Duration d) {
-        return new SyncLoop(chain, sink, s, out, ticker).run(d);
+        return new SyncLoop(chain, sink, s, out, ticker, io).run(d);
+    }
+
+    /** 假链创建后过了几秒（假时间）。 */
+    private long elapsedSeconds() {
+        return (ticker.nanoTime() - chain.startNanos) / 1_000_000_000L;
+    }
+
+    private static SyncSettings tune(SyncSettings s, Duration maxNodeLag, double maxIoPressure, int parallel) {
+        return new SyncSettings(s.pollInterval(), s.tailBatchBlocks(), s.maxCatchUpBlocks(), s.backfill(),
+                s.backfillFromBlock(), s.backfillBatchBlocks(), s.sliceBlocks(), s.backfillRequestsPerDay(),
+                s.backfillRetryPause(), maxNodeLag, maxIoPressure, "/fake/io.pressure", parallel, s.canaryBlock(),
+                s.canaryInterval(), s.silenceBlocks(), s.storeMaxAttempts(), s.storeBackoff(), s.statusInterval(),
+                s.rollupInterval());
     }
 
     private String output() {
@@ -501,7 +519,8 @@ class SyncLoopTest {
     private static SyncSettings maxNodeLag(SyncSettings s, Duration lag) {
         return new SyncSettings(s.pollInterval(), s.tailBatchBlocks(), s.maxCatchUpBlocks(), s.backfill(),
                 s.backfillFromBlock(), s.backfillBatchBlocks(), s.sliceBlocks(), s.backfillRequestsPerDay(),
-                s.backfillRetryPause(), lag, s.canaryBlock(), s.canaryInterval(), s.silenceBlocks(),
+                s.backfillRetryPause(), lag, s.backfillMaxIoPressure(), s.ioPressureFile(), s.backfillParallelRequests(),
+                s.canaryBlock(), s.canaryInterval(), s.silenceBlocks(),
                 s.storeMaxAttempts(), s.storeBackoff(), s.statusInterval(), s.rollupInterval());
     }
 
@@ -572,6 +591,112 @@ class SyncLoopTest {
 
         assertEquals(List.of(), sink.gaps(tip - 2_000, tip), "关掉检查就照常回填");
         assertFalse(output().contains("回填暂停"), output());
+    }
+
+    // ------------------------------------------------------------------ 和节点追块一起跑：看硬盘压力，并行取回执
+
+    @Test
+    void backfillWaitsWhileTheDiskIsSaturatedButTheTailKeepsGoing() {
+        io = () -> 45.0; // 2026-12-04 03:17 那次存储卡顿实测 full 80–90%
+        sink.commitRange(HEIGHT - 100, HEIGHT);
+        chain.isBackfill = n -> n >= 0 && n < HEIGHT - 100;
+        // 节点落后的检查关掉：节点在追块，落后好几天，回填照样要跑
+        SyncSettings s = tune(with(backfill(HEIGHT - 2_000), 0, -1, 0), Duration.ZERO, 25, 1);
+
+        SyncLoop.Result r = run(s, Duration.ofHours(1));
+
+        assertEquals(0, r.exitCode(), output());
+        assertEquals(0, chain.backfillRequests, "硬盘卡着时回填一个请求都不发");
+        assertTrue(sink.committed.last() >= chain.latest() - 1, "跟块照常");
+        String lastStatus = output().substring(output().lastIndexOf("回填："));
+        assertTrue(lastStatus.contains("硬盘压力 45.0%"), "状态行要说为什么停: " + lastStatus);
+    }
+
+    @Test
+    void backfillPausesWhenTheDiskSaturatesAndResumesOnlyWellBelowTheLimit() {
+        // 0–10 分钟 5%；10–30 分钟 40%（超过上限 25%）；30–40 分钟 20%（低于上限，但没回到一半 12.5% 以内）；之后 5%
+        io = () -> {
+            long t = elapsedSeconds();
+            return t < 600 ? 5 : t < 1_800 ? 40 : t < 2_400 ? 20 : 5;
+        };
+        chain.isBackfill = n -> n >= 0 && n < HEIGHT;
+        // 每天 8,640 次 = 每 210 秒一批：一小时补不完，整个过程回填都有活干
+        SyncSettings s = tune(with(backfill(HEIGHT - 50_000), 8_640, -1, 0), Duration.ZERO, 25, 1);
+
+        SyncLoop.Result r = run(s, Duration.ofHours(1));
+
+        assertEquals(0, r.exitCode(), output());
+        List<Long> t = chain.backfillRequestSeconds;
+        assertTrue(t.stream().anyMatch(x -> x < 600), "硬盘不忙时照常回填");
+        assertEquals(List.of(), t.stream().filter(x -> x > 600 && x < 2_400).toList(),
+                "超过 25% 就停，回到 12.5% 以内才继续，不是一低于 25% 就继续: " + output());
+        assertTrue(t.stream().anyMatch(x -> x >= 2_400), "压力下来后接着回填");
+        assertTrue(output().contains("回填第一次因为硬盘压力暂停"), output());
+        String lastStatus = output().substring(output().lastIndexOf("回填："));
+        assertTrue(lastStatus.matches("(?s).*因硬盘压力暂停过 1 次，共 (29 分|30 分).*"), "停了约 30 分钟: " + lastStatus);
+    }
+
+    @Test
+    void backfillStopsWhenThePressureFileCanNoLongerBeRead() {
+        io = () -> {
+            if (elapsedSeconds() >= 600) {
+                throw new java.io.IOException("模拟：节点重启后它的 cgroup 目录没了");
+            }
+            return 5;
+        };
+        chain.isBackfill = n -> n >= 0 && n < HEIGHT;
+        SyncSettings s = tune(with(backfill(HEIGHT - 50_000), 8_640, -1, 0), Duration.ZERO, 25, 1);
+
+        SyncLoop.Result r = run(s, Duration.ofHours(1));
+
+        assertEquals(0, r.exitCode(), "只停回填，跟块照常: " + output());
+        assertEquals(List.of(), chain.backfillRequestSeconds.stream().filter(x -> x > 600).toList(),
+                "读不到压力就不回填：没有刹车时不跑");
+        assertTrue(output().contains("读不到硬盘压力") && output().contains("cgroup 目录没了"), output());
+    }
+
+    @Test
+    void anUnreadablePressureFileAtStartupIsAConfigError() {
+        io = () -> {
+            throw new java.nio.file.NoSuchFileException("/fake/io.pressure");
+        };
+        SyncSettings s = tune(with(backfill(HEIGHT - 100), 0, -1, 0), Duration.ZERO, 25, 1);
+
+        SyncLoop.Result r = run(s, Duration.ofMinutes(10));
+
+        assertEquals(1, r.exitCode(), output());
+        assertTrue(r.reason().contains("sync.backfill.io-pressure-file"), r.reason());
+        assertTrue(sink.committed.isEmpty(), "配置错了，一块都不写");
+    }
+
+    @Test
+    void parallelBackfillKeepsSeveralReceiptRequestsInFlightButNoMoreThanConfigured() {
+        chain.isBackfill = n -> n >= 0 && n < HEIGHT;
+        chain.receiptsSleepMs = 20; // 真实时间：让并行的请求真的叠在一起
+        SyncSettings s = tune(with(backfill(HEIGHT - 200), 0, -1, 0), Duration.ZERO, 0, 4);
+
+        SyncLoop.Result r = run(s, Duration.ofMinutes(10));
+
+        assertEquals(0, r.exitCode(), output());
+        assertEquals(List.of(), sink.gaps(HEIGHT - 200, HEIGHT), "并行取，照样一块不缺");
+        assertEquals(List.of(), sink.writtenTwice(), "每块只写一次");
+        int max = chain.maxReceiptsInFlight.get();
+        assertTrue(max >= 2 && max <= 4, "同时在路上的回执请求要 >1（真的并行）且 ≤ 4（不超过配置）: " + max);
+    }
+
+    @Test
+    void inParallelBackfillABlockWhoseReceiptsAreIncompleteIsRetriedInTheNextPass() {
+        chain.incompleteTimes.put(HEIGHT - 10, 1);
+        chain.incompleteTimes.put(HEIGHT - 11, 1);
+        SyncSettings s = tune(with(backfill(HEIGHT - 100), 0, -1, 0), Duration.ZERO, 0, 4);
+
+        SyncLoop.Result r = run(s, Duration.ofMinutes(20));
+
+        assertEquals(0, r.exitCode(), output());
+        assertEquals(List.of(), sink.gaps(HEIGHT - 100, HEIGHT), output());
+        assertEquals(List.of(), sink.writtenTwice());
+        assertTrue(output().contains("2 块暂时取不到"), output());
+        assertTrue(output().contains("回填完成"), output());
     }
 
     // ------------------------------------------------------------------ 内部交易检查

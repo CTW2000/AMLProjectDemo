@@ -22,6 +22,8 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.SortedSet;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongPredicate;
 import java.util.function.LongUnaryOperator;
 
@@ -153,7 +155,7 @@ final class SyncFakes {
                     new TransactionInfo(txId(n, 'b'), n, 0, 100, false, "SUCCESS", null, List.of(), internals));
         }
 
-        private void count(long blockNumber) {
+        private synchronized void count(long blockNumber) {
             requests++;
             if (isBackfill.test(blockNumber)) {
                 backfillRequests++;
@@ -213,8 +215,35 @@ final class SyncFakes {
             return list;
         }
 
+        /** 取回执时在里面停多久（真实时间，毫秒），让并行的请求真的叠在一起；0 = 不停。 */
+        volatile long receiptsSleepMs;
+        final AtomicInteger receiptsInFlight = new AtomicInteger();
+        /** 同时在路上的回执请求最多有过几个。 */
+        final AtomicInteger maxReceiptsInFlight = new AtomicInteger();
+        /** 取回执的线程（看并行是不是真的在别的线程上跑）。 */
+        final Set<String> receiptThreads = ConcurrentHashMap.newKeySet();
+
+        /** 回填会从几个线程同时调这里：计数和账本在锁里改，停顿在锁外，才能叠在一起。 */
         @Override
         public List<TransactionInfo> getTransactionInfos(long n) {
+            maxReceiptsInFlight.accumulateAndGet(receiptsInFlight.incrementAndGet(), Math::max);
+            receiptThreads.add(Thread.currentThread().toString());
+            try {
+                if (receiptsSleepMs > 0 && isBackfill.test(n)) {
+                    try {
+                        Thread.sleep(receiptsSleepMs);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(e);
+                    }
+                }
+                return receiptsLocked(n);
+            } finally {
+                receiptsInFlight.decrementAndGet();
+            }
+        }
+
+        private synchronized List<TransactionInfo> receiptsLocked(long n) {
             count(n);
             if (n == canaryBlock) {
                 canaryCalls++;

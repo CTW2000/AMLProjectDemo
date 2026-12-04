@@ -63,10 +63,17 @@ sync.tail.poll-interval-ms=300000
 sync.tail.batch-blocks=100
 ```
 
-回填（补历史）：节点和我们的库在同一块硬盘上，回填读老块会和节点追块抢硬盘。sync 自带保护：节点的最新固化块
-比现在晚超过 10 分钟就暂停回填，回到 5 分钟以内再继续（日志里有「回填暂停」「回填继续」，状态行写着暂停原因）。
-开回填要改 `sync.backfill.from-block` 和 `sync.backfill.requests-per-day` 并重启 aml-sync：先经用户和同事同意
-（老块的读压力在节点上），两个会话说好了再动，先短时间试跑、看 iostat 和节点落后，再定速度。
+回填（补历史）：节点和我们的库在同一块硬盘上，回填读老块会和节点追块抢硬盘。用户和同事同意（2026-12-04）
+回填和节点追块一起跑，用硬盘剩下的余量，尽量快。sync 里两种自动刹车，都是超过上限就暂停、回到一半以内再继续，跟块照常：
+
+- 节点落后：`sync.backfill.max-node-lag-ms`。节点在追块（落后好几天）时要设成 0，否则回填一直停着；节点追上以后可以再打开。
+- 硬盘压力：`sync.backfill.max-io-pressure`（百分比，0 = 不看）。读 `sync.backfill.io-pressure-file` 里 full 那一行的 avg10。
+  这台服务器上用节点自己的 cgroup：`/sys/fs/cgroup/system.slice/tron-fullnode.service/io.pressure`（aml 读得到），
+  它高说明节点的进程全都卡在等硬盘。第一次暂停打一行日志，之后的次数和时长在状态行里。
+
+速度：`sync.backfill.parallel-requests` 同时取几个块的回执（默认 1），总速度还受 `node.http.max-requests-per-second`
+（默认 10，这台要调高）和 `sync.backfill.requests-per-day`（0 = 不限）限制。改这些都要重启 aml-sync，
+两个会话说好了再动；先试跑、看节点每分钟追多少块、iostat、PSI，再定档位和刹车门槛。
 
 注：连库测试里有两个是给测试环境用的（要求测试库不是 UTC 时区、用 system.query_log 做证据），
 在这份生产配置上会失败，属正常；程序本身只用到 system.settings 和 system.tables。

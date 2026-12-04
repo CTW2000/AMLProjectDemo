@@ -44,11 +44,35 @@ class SyncSettingsTest {
     void rejectsBatchesTheNodeCannotServe() {
         SyncSettings base = SyncSettings.from(AppConfig.load(Path.of("does-not-exist"), Map.of()));
         assertThrows(IllegalArgumentException.class, () -> new SyncSettings(base.pollInterval(), 101,
-                base.maxCatchUpBlocks(), false, -1, 20, 100_000, 0, base.backfillRetryPause(), base.backfillMaxNodeLag(), -1,
+                base.maxCatchUpBlocks(), false, -1, 20, 100_000, 0, base.backfillRetryPause(), base.backfillMaxNodeLag(),
+                0, "/proc/pressure/io", 1, -1,
                 base.canaryInterval(), 0, 10, base.storeBackoff(), base.statusInterval(), base.rollupInterval()));
         assertThrows(IllegalArgumentException.class, () -> new SyncSettings(Duration.ZERO, 100,
-                base.maxCatchUpBlocks(), false, -1, 20, 100_000, 0, base.backfillRetryPause(), base.backfillMaxNodeLag(), -1,
+                base.maxCatchUpBlocks(), false, -1, 20, 100_000, 0, base.backfillRetryPause(), base.backfillMaxNodeLag(),
+                0, "/proc/pressure/io", 1, -1,
                 base.canaryInterval(), 0, 10, base.storeBackoff(), base.statusInterval(), base.rollupInterval()));
+    }
+
+    @Test
+    void ioPressureBrakeIsOffAndReceiptsAreFetchedOneByOneByDefault() {
+        SyncSettings base = SyncSettings.from(AppConfig.load(Path.of("does-not-exist"), Map.of()));
+        assertEquals(0, base.backfillMaxIoPressure(), "Mac 上没有 PSI，默认不看；服务器上配");
+        assertEquals("/proc/pressure/io", base.ioPressureFile());
+        assertEquals(1, base.backfillParallelRequests());
+        for (double bad : new double[]{-1, 100, Double.NaN}) {
+            assertThrows(IllegalArgumentException.class, () -> withIoAndParallel(base, bad, "/proc/pressure/io", 1));
+        }
+        assertThrows(IllegalArgumentException.class, () -> withIoAndParallel(base, 25, " ", 1));
+        assertThrows(IllegalArgumentException.class, () -> withIoAndParallel(base, 0, "/proc/pressure/io", 0));
+        assertThrows(IllegalArgumentException.class, () -> withIoAndParallel(base, 0, "/proc/pressure/io", 65));
+        assertEquals(64, withIoAndParallel(base, 25, "/proc/pressure/io", 64).backfillParallelRequests());
+    }
+
+    private static SyncSettings withIoAndParallel(SyncSettings b, double io, String file, int parallel) {
+        return new SyncSettings(b.pollInterval(), b.tailBatchBlocks(), b.maxCatchUpBlocks(), b.backfill(),
+                b.backfillFromBlock(), b.backfillBatchBlocks(), b.sliceBlocks(), b.backfillRequestsPerDay(),
+                b.backfillRetryPause(), b.backfillMaxNodeLag(), io, file, parallel, b.canaryBlock(), b.canaryInterval(),
+                b.silenceBlocks(), b.storeMaxAttempts(), b.storeBackoff(), b.statusInterval(), b.rollupInterval());
     }
 
     @Test
@@ -59,7 +83,8 @@ class SyncSettingsTest {
         SyncSettings off = SyncSettings.from(AppConfig.load(local, Map.of()));
         assertEquals(Duration.ZERO, off.backfillMaxNodeLag(), "0 = 不检查，要能配");
         assertThrows(IllegalArgumentException.class, () -> new SyncSettings(base.pollInterval(), 20,
-                base.maxCatchUpBlocks(), false, -1, 20, 100_000, 0, base.backfillRetryPause(), Duration.ofMillis(-1), -1,
+                base.maxCatchUpBlocks(), false, -1, 20, 100_000, 0, base.backfillRetryPause(), Duration.ofMillis(-1),
+                0, "/proc/pressure/io", 1, -1,
                 base.canaryInterval(), 0, 10, base.storeBackoff(), base.statusInterval(), base.rollupInterval()));
     }
 }

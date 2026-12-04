@@ -19,6 +19,9 @@ import java.time.Duration;
  * @param backfillRequestsPerDay  回填每天最多用多少次请求；0 = 不限（自建节点）
  * @param backfillRetryPause      一轮回填有失败的批时，等多久再扫下一轮
  * @param backfillMaxNodeLag      节点的最新固化块比现在晚超过这么久就暂停回填，回到一半以内再继续；0 = 不检查
+ * @param backfillMaxIoPressure   硬盘压力（PSI full avg10，0–100）超过这个百分比就暂停回填，回到一半以内再继续；0 = 不检查
+ * @param ioPressureFile          从哪个文件读硬盘压力：整台机器的 /proc/pressure/io，或者某个 cgroup 的 io.pressure
+ * @param backfillParallelRequests 回填时同时有几个取回执的请求在节点上（1 = 一个一个取）
  * @param canaryBlock             金丝雀块：已知有内部交易的块，定期取它的回执确认数据源还在记；-1 = 不检查
  * @param canaryInterval          金丝雀块多久查一次
  * @param silenceBlocks           连续多少个块没有内部交易就报警；0 = 不检查
@@ -38,6 +41,9 @@ public record SyncSettings(
         long backfillRequestsPerDay,
         Duration backfillRetryPause,
         Duration backfillMaxNodeLag,
+        double backfillMaxIoPressure,
+        String ioPressureFile,
+        int backfillParallelRequests,
         long canaryBlock,
         Duration canaryInterval,
         int silenceBlocks,
@@ -45,6 +51,9 @@ public record SyncSettings(
         Duration storeBackoff,
         Duration statusInterval,
         Duration rollupInterval) {
+
+    /** 同时在节点上的回执请求最多这么多：再多节点也是排队，只会占着连接。 */
+    public static final int MAX_PARALLEL_REQUESTS = 64;
 
     public SyncSettings {
         positive(pollInterval, "sync.tail.poll-interval-ms");
@@ -65,6 +74,17 @@ public record SyncSettings(
         positive(backfillRetryPause, "sync.backfill.retry-pause-ms");
         if (backfillMaxNodeLag == null || backfillMaxNodeLag.isNegative()) {
             throw new IllegalArgumentException("sync.backfill.max-node-lag-ms 不能是负数（0 = 不检查）");
+        }
+        if (!(backfillMaxIoPressure >= 0 && backfillMaxIoPressure < 100)) {
+            throw new IllegalArgumentException("sync.backfill.max-io-pressure 取值 0–100（百分比，0 = 不检查），实际是 "
+                    + backfillMaxIoPressure);
+        }
+        if (backfillMaxIoPressure > 0 && (ioPressureFile == null || ioPressureFile.isBlank())) {
+            throw new IllegalArgumentException("设了 sync.backfill.max-io-pressure，就要设 sync.backfill.io-pressure-file");
+        }
+        if (backfillParallelRequests < 1 || backfillParallelRequests > MAX_PARALLEL_REQUESTS) {
+            throw new IllegalArgumentException("sync.backfill.parallel-requests 取值 1–" + MAX_PARALLEL_REQUESTS
+                    + "，实际是 " + backfillParallelRequests);
         }
         if (canaryBlock < -1) {
             throw new IllegalArgumentException("sync.canary.block 只能是 -1（不检查）或块号");
@@ -93,6 +113,9 @@ public record SyncSettings(
                 c.getLong("sync.backfill.requests-per-day"),
                 Duration.ofMillis(c.getLong("sync.backfill.retry-pause-ms")),
                 Duration.ofMillis(c.getLong("sync.backfill.max-node-lag-ms")),
+                c.getDouble("sync.backfill.max-io-pressure"),
+                c.getString("sync.backfill.io-pressure-file"),
+                c.getInt("sync.backfill.parallel-requests"),
                 c.getLong("sync.canary.block"),
                 Duration.ofMillis(c.getLong("sync.canary.interval-ms")),
                 c.getInt("sync.internal-tx.silence-blocks"),
@@ -105,7 +128,8 @@ public record SyncSettings(
     /** 命令行覆盖回填（--no-backfill、--backfill-from N）。 */
     public SyncSettings withBackfill(boolean on, long fromBlock) {
         return new SyncSettings(pollInterval, tailBatchBlocks, maxCatchUpBlocks, on, fromBlock,
-                backfillBatchBlocks, sliceBlocks, backfillRequestsPerDay, backfillRetryPause, backfillMaxNodeLag, canaryBlock,
+                backfillBatchBlocks, sliceBlocks, backfillRequestsPerDay, backfillRetryPause, backfillMaxNodeLag, backfillMaxIoPressure, ioPressureFile,
+                backfillParallelRequests, canaryBlock,
                 canaryInterval, silenceBlocks, storeMaxAttempts, storeBackoff, statusInterval, rollupInterval);
     }
 

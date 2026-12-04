@@ -8,6 +8,7 @@ import com.amlproject.tron.node.TronNodeClient;
 import com.amlproject.tron.node.model.Block;
 import com.amlproject.tron.node.model.TransactionInfo;
 
+import java.io.IOException;
 import java.io.PrintStream;
 import java.time.Duration;
 import java.time.Instant;
@@ -17,6 +18,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 /**
  * 阶段 3：持续跟新块，空闲时按额度回填历史。单线程，一个循环里轮流做这几件事：
@@ -27,7 +33,9 @@ import java.util.OptionalLong;
  *   <li><b>回填</b>（空闲时）：在 [回填下界, 跟块起点) 里从新往旧找没提交的块，一批批补。回填下界是库里最小的块
  *       （或 --backfill-from，取小的），所以库里已有范围内的缺口（停机、追块上限、手动 ingest 留下的）一定会补上。
  *       每批先从令牌桶里拿够「1 + 块数」个令牌（每天最多 N 次请求），拿不够就等。
- *       节点自己在追块时（最新固化块比现在晚超过 max-node-lag）不回填，让节点先追，见 {@link #nodeBehind}。</li>
+ *       节点自己在追块时（最新固化块比现在晚超过 max-node-lag）不回填，让节点先追，见 {@link #nodeBehind}；
+ *       和节点追块一起跑时改看硬盘压力，硬盘成了瓶颈就停，见 {@link #ioBusy}。
+ *       回执可以几个请求同时取（parallel-requests），见 {@link #withReceipts}。</li>
  *   <li><b>检查</b>：每小时取一次金丝雀块的回执，确认数据源还在记内部交易；跟块、回填时顺手数内部交易，
  *       连续 N 块都没有就报警。</li>
  *   <li><b>日汇总</b>：启动后马上、之后每小时重算一次已经完整的 UTC 天。</li>
@@ -71,6 +79,7 @@ public final class SyncLoop {
     private final Ticker ticker;
     private final PrintStream out;
     private final HistoryCoverage coverage;
+    private final IoPressure io;
     private volatile boolean stopRequested;
 
     // ---- 跟块 ----
@@ -101,6 +110,16 @@ public final class SyncLoop {
     private long nodeLagMs = -1;
     private boolean pausedForNode;
     private long pausedForNodeSince;
+    /** 并行取回执的线程；parallel-requests = 1 时没有（一个一个取，和原来一样）。 */
+    private ExecutorService receiptPool;
+    // 硬盘压力：上次读到的值（-1 = 读不到）、暂停状态、暂停过几次、一共停了多久
+    private double ioPressure = -1;
+    private String ioProblem;
+    private boolean pausedForIo;
+    private long pausedForIoSince;
+    private long ioPausedNanos;
+    private int ioPauses;
+    private boolean ioPauseLogged;
 
     // ---- 其他 ----
     private long started;
@@ -117,12 +136,18 @@ public final class SyncLoop {
     }
 
     SyncLoop(TronNodeClient client, BlockSink sink, SyncSettings settings, PrintStream out, Ticker ticker) {
+        this(client, sink, settings, out, ticker, IoPressure.file(settings.ioPressureFile()));
+    }
+
+    SyncLoop(TronNodeClient client, BlockSink sink, SyncSettings settings, PrintStream out, Ticker ticker,
+             IoPressure io) {
         this.client = client;
         this.sink = sink;
         this.s = settings;
         this.out = out;
         this.ticker = ticker;
         this.coverage = client.historyCoverage();
+        this.io = io;
         this.tailWatch = new InternalTxWatch(settings.silenceBlocks());
         this.backfillWatch = new InternalTxWatch(settings.silenceBlocks());
     }
@@ -272,6 +297,21 @@ public final class SyncLoop {
             return;
         }
         budget = new TokenBucket(s.backfillRequestsPerDay(), s.backfillBatchBlocks() + 1, ticker.nanoTime());
+        if (s.backfillMaxIoPressure() > 0) {
+            try {
+                ioPressure = io.fullAvg10();
+            } catch (IOException e) {
+                throw new SyncStoppedException("配置错误：读不到硬盘压力（sync.backfill.io-pressure-file = " + s.ioPressureFile()
+                        + "）：" + e.getMessage() + "。只有 Linux 有 PSI；不看硬盘压力就把 sync.backfill.max-io-pressure 设成 0");
+            }
+            say(String.format("回填看硬盘压力：%s 里 full avg10 现在 %.1f%%，超过 %.1f%% 暂停，回到 %.1f%% 以内再继续",
+                    s.ioPressureFile(), ioPressure, s.backfillMaxIoPressure(), s.backfillMaxIoPressure() / 2));
+        }
+        if (s.backfillParallelRequests() > 1) {
+            receiptPool = Executors.newFixedThreadPool(s.backfillParallelRequests(),
+                    Thread.ofVirtual().name("backfill-receipts-", 0).factory());
+            say("回填同时取 " + s.backfillParallelRequests() + " 个块的回执（sync.backfill.parallel-requests）");
+        }
         newPass(ticker.nanoTime());
         long size = tailStart - backfillFrom;
         long perDay = Math.max(1, blocksPerDay());
@@ -388,7 +428,7 @@ public final class SyncLoop {
     // =====================================================================
 
     private boolean backfillReady(long now) {
-        if (plan == null || now - backfillResumeAt < 0 || nodeBehind(now)) {
+        if (plan == null || now - backfillResumeAt < 0 || nodeBehind(now) || ioBusy(now)) {
             return false;
         }
         if (pending == null) {
@@ -434,6 +474,45 @@ public final class SyncLoop {
         return behind;
     }
 
+    /**
+     * 和节点追块一起跑时的刹车：硬盘压力（PSI full avg10）超过上限就不回填，回到一半以内才继续；读不到也不回填
+     * （没有刹车时不跑）。full 高 = 所有没闲着的任务同时卡在等硬盘，硬盘成了瓶颈，节点追块也在等。
+     * 压力随回填一开一停来回变，暂停开开停停是正常的：只在第一次暂停时打一行日志，之后的次数和时长记在状态行里。
+     * 每次要发一批之前读一次（读 /proc 很便宜，内核每 2 秒更新一次）。
+     */
+    private boolean ioBusy(long now) {
+        double limit = s.backfillMaxIoPressure();
+        if (limit <= 0) {
+            return false;
+        }
+        try {
+            ioPressure = io.fullAvg10();
+            ioProblem = null;
+        } catch (IOException e) {
+            if (ioProblem == null) {
+                say("⚠ 读不到硬盘压力（" + s.ioPressureFile() + "）：" + e.getMessage()
+                        + "。回填暂停，读到了再继续（没有刹车时不跑）；跟新块照常");
+            }
+            ioPressure = -1;
+            ioProblem = e.getMessage();
+        }
+        boolean busy = ioPressure < 0 || ioPressure > (pausedForIo ? limit / 2 : limit);
+        if (busy && !pausedForIo) {
+            pausedForIo = true;
+            pausedForIoSince = now;
+            ioPauses++;
+            if (!ioPauseLogged && ioPressure >= 0) {
+                ioPauseLogged = true;
+                say(String.format("回填第一次因为硬盘压力暂停：full avg10 = %.1f%%，超过上限 %.1f%%（sync.backfill.max-io-pressure），"
+                        + "回到 %.1f%% 以内再继续。之后每次暂停只记在状态行里", ioPressure, limit, limit / 2));
+            }
+        } else if (!busy && pausedForIo) {
+            pausedForIo = false;
+            ioPausedNanos += now - pausedForIoSince;
+        }
+        return busy;
+    }
+
     private String nodeLagText() {
         return nodeLagMs < 0 ? "上次没问到节点的最新固化块，不知道它落后多少"
                 : "节点的最新固化块比现在晚 " + human(nodeLagMs);
@@ -471,16 +550,7 @@ public final class SyncLoop {
             batchFailed();
             return;
         }
-        List<BlockWithReceipts> ready = new ArrayList<>();
-        for (Block b : blocks) {
-            try {
-                ready.add(BlockWithReceipts.of(b, client.getTransactionInfos(b.number()), coverage));
-            } catch (NodeException e) {
-                // 这一块下一轮再试；同一批的其他块照写
-                passFailed++;
-                lastBackfillProblem = e.getMessage();
-            }
-        }
+        List<BlockWithReceipts> ready = withReceipts(blocks);
         if (ready.isEmpty()) {
             batchFailed();
             return;
@@ -505,6 +575,48 @@ public final class SyncLoop {
                     + "ZAN 是 61,639,105）；如果是很早的历史（2019 年以前合约很少），也可能是正常现象，调大或关掉 "
                     + "sync.internal-tx.silence-blocks。这些块已经写进库，配好边界后要整段重灌。跟新块不受影响");
         }
+    }
+
+    /**
+     * 取一批块的回执。回填最慢的一步是一块一块等回执，parallel-requests > 1 时同时发这么多个请求。
+     * 某块取不到（节点错误）只记失败、下一轮再补，同一批的其他块照写；结果按块号顺序，和一个一个取一样。
+     * 节点错误以外的异常（程序问题）照旧往上抛。
+     */
+    private List<BlockWithReceipts> withReceipts(List<Block> blocks) throws InterruptedException {
+        List<BlockWithReceipts> ready = new ArrayList<>();
+        if (receiptPool == null) {
+            for (Block b : blocks) {
+                try {
+                    ready.add(BlockWithReceipts.of(b, client.getTransactionInfos(b.number()), coverage));
+                } catch (NodeException e) {
+                    receiptsFailed(e);
+                }
+            }
+            return ready;
+        }
+        List<Callable<BlockWithReceipts>> tasks = new ArrayList<>();
+        for (Block b : blocks) {
+            tasks.add(() -> BlockWithReceipts.of(b, client.getTransactionInfos(b.number()), coverage));
+        }
+        for (Future<BlockWithReceipts> f : receiptPool.invokeAll(tasks)) {
+            try {
+                ready.add(f.get());
+            } catch (ExecutionException e) {
+                switch (e.getCause()) {
+                    case NodeException ne -> receiptsFailed(ne);
+                    case RuntimeException re -> throw re;
+                    case Error er -> throw er;
+                    default -> throw new IllegalStateException(e.getCause());
+                }
+            }
+        }
+        return ready;
+    }
+
+    /** 这一块下一轮再试；同一批的其他块照写。 */
+    private void receiptsFailed(NodeException e) {
+        passFailed++;
+        lastBackfillProblem = e.getMessage();
     }
 
     /** 连续几批一个块都没取到：暂停一会儿再试（不是永久停）。 */
@@ -669,6 +781,13 @@ public final class SyncLoop {
             if (plan != null) {
                 sb.append(String.format("，这一轮还剩约 %,d 块没扫", plan.remainingBlocks()));
             }
+            if (plan != null && s.backfillMaxIoPressure() > 0) {
+                long paused = ioPausedNanos + (pausedForIo ? ticker.nanoTime() - pausedForIoSince : 0);
+                sb.append(String.format("\n   硬盘压力 %s（上限 %.1f%%）%s；因硬盘压力暂停过 %d 次，共 %s",
+                        ioPressure < 0 ? "读不到：" + ioProblem : String.format("%.1f%%", ioPressure),
+                        s.backfillMaxIoPressure(), pausedForIo ? "，暂停中" : "", ioPauses,
+                        human(Duration.ofNanos(paused).toMillis())));
+            }
         }
         sb.append(String.format("\n   请求：本次 %,d 次（按这个速度每天约 %,d 次）；转账 %,d 条",
                 requests, (long) (requests * 86_400e9 / elapsedNanos), transfers));
@@ -683,6 +802,9 @@ public final class SyncLoop {
     }
 
     private Result finish(int code, String reason) {
+        if (receiptPool != null) {
+            receiptPool.shutdownNow();
+        }
         try {
             printStatus();
         } catch (RuntimeException e) {
