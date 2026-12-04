@@ -235,6 +235,41 @@ class GrpcJsonTest {
     }
 
     @Test
+    void memoAndEveryLogFieldComeThroughForTheSecondLayer() throws IOException {
+        // 第二层要存的：交易备注 raw_data.data、每条 log 的 address / 全部 topics / data（Approval 等非 Transfer 事件也要）。
+        // 节点不带 visible 时 bytes 一律十六进制；data(10) 按编号排在 contract(11) 前面
+        Protocol.Transaction base = tx(ContractType.TransferContract, BalanceContract.TransferContract.newBuilder()
+                .setOwnerAddress(OWNER).setToAddress(TO).setAmount(1).build(), 0);
+        Protocol.Transaction t = base.toBuilder().setRawData(base.getRawData().toBuilder()
+                .setData(ByteString.copyFromUtf8("备注 memo"))).build();
+        ObjectNode o = GrpcJson.transaction(t, TXID);
+        List<String> names = new java.util.ArrayList<>();
+        o.get("raw_data").fieldNames().forEachRemaining(names::add);
+        assertEquals(List.of("ref_block_bytes", "ref_block_hash", "expiration", "data", "contract", "timestamp"), names);
+        assertEquals(HEX.formatHex("备注 memo".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                o.at("/raw_data/data").asText());
+
+        String approval = "8c5be1e5ebec7d5bd14f71427b1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
+        Protocol.TransactionInfo info = Protocol.TransactionInfo.newBuilder().setId(TXID).setBlockNumber(9)
+                .addLog(Protocol.TransactionInfo.Log.newBuilder()
+                        .setAddress(bytes("a614f803b6fd780986a42c78ec9c7f77e6ded13c"))
+                        .addTopics(bytes(approval)).addTopics(bytes("00".repeat(12) + "aa".repeat(20)))
+                        .addTopics(bytes("00".repeat(12) + "bb".repeat(20)))
+                        .setData(bytes("ff".repeat(32))))
+                // 匿名事件：没有 topics；data 为空：不打印
+                .addLog(Protocol.TransactionInfo.Log.newBuilder().setAddress(bytes("cc".repeat(20))))
+                .build();
+        JsonNode a = GrpcJson.transactionInfos(TransactionInfoList.newBuilder().addTransactionInfo(info).build());
+        String expected = """
+                [{"id":"%s","blockNumber":9,"log":[
+                  {"address":"a614f803b6fd780986a42c78ec9c7f77e6ded13c","topics":["%s","%s","%s"],"data":"%s"},
+                  {"address":"%s"}]}]
+                """.formatted("11".repeat(32), approval, "00".repeat(12) + "aa".repeat(20),
+                "00".repeat(12) + "bb".repeat(20), "ff".repeat(32), "cc".repeat(20));
+        assertEquals(json(expected).toString(), a.toString());
+    }
+
+    @Test
     void numbersBeyondIntAreLongNodesLikeJacksonReadsThem() throws IOException {
         Protocol.TransactionInfo info = Protocol.TransactionInfo.newBuilder().setFee(3_000_000_000L)
                 .setBlockNumber(1).build();

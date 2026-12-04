@@ -69,6 +69,13 @@ public final class CompareSourcesCommand {
     private long transactions;
     private long logs;
     private long internals;
+    /** 第二层要存的字段在样本里出现了多少（样本没碰到的，比对就没证明它）。 */
+    private long memos;
+    private long transferLogs;
+    private long approvalLogs;
+    private long otherLogs;
+    private static final String TRANSFER_TOPIC = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+    private static final String APPROVAL_TOPIC = "8c5be1e5ebec7d5bd14f71427b1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
 
     /**
      * @param saveDir 不为 null 时，把每个块两边的原始数据存下来（HTTP 的 JSON、gRPC 的 protobuf 二进制），做测试样例用
@@ -135,6 +142,7 @@ public final class CompareSourcesCommand {
             } else if (diff == null) {
                 same++;
                 count(h.parsed());
+                countSecondLayerFields(h.blockJson(), h.infosJson());
             } else {
                 different++;
                 out.printf("✗ 块 %,d 不一致：%s%n", n, diff);
@@ -152,6 +160,8 @@ public final class CompareSourcesCommand {
         out.printf("结果：%d 个块完全一致，%d 个两边都失败且报错相同，%d 个不一致%n", same, bothFailed, different);
         out.printf("覆盖：%,d 笔交易、%,d 条事件日志、%,d 条内部交易；交易类型 %s%n",
                 transactions, logs, internals, contractTypes);
+        out.printf("第二层要用的字段：带备注（raw_data.data）的交易 %,d 笔；事件日志 Transfer %,d、Approval %,d、其它 %,d 条%n",
+                memos, transferLogs, approvalLogs, otherLogs);
         int compared = same + bothFailed + different;
         if (compared > 0) {
             out.printf("耗时（取块 + 回执，含解析）：HTTP 平均 %.1f 毫秒/块，gRPC 平均 %.1f 毫秒/块%n",
@@ -338,6 +348,31 @@ public final class CompareSourcesCommand {
         for (TransactionInfo info : parsed.receipts()) {
             logs += info.logs().size();
             internals += info.internalTransactions().size();
+        }
+    }
+
+    private void countSecondLayerFields(String blockJson, String infosJson) {
+        try {
+            com.fasterxml.jackson.databind.ObjectMapper m = new com.fasterxml.jackson.databind.ObjectMapper();
+            for (JsonNode tx : m.readTree(blockJson).path("transactions")) {
+                if (tx.path("raw_data").has("data")) {
+                    memos++;
+                }
+            }
+            for (JsonNode info : m.readTree(infosJson)) {
+                for (JsonNode log : info.path("log")) {
+                    String topic0 = log.path("topics").path(0).asText("");
+                    if (topic0.equals(TRANSFER_TOPIC)) {
+                        transferLogs++;
+                    } else if (topic0.equals(APPROVAL_TOPIC)) {
+                        approvalLogs++;
+                    } else {
+                        otherLogs++;
+                    }
+                }
+            }
+        } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
         }
     }
 

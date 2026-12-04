@@ -62,7 +62,8 @@ class CompareSourcesCommandTest {
                         .setParameter(Any.pack(BalanceContract.TransferContract.newBuilder()
                                 .setOwnerAddress(ByteString.copyFrom(HEX.parseHex("41" + "aa".repeat(20))))
                                 .setToAddress(ByteString.copyFrom(HEX.parseHex("41" + "bb".repeat(20))))
-                                .setAmount(1000 + n).build()))))
+                                .setAmount(1000 + n).build())))
+                        .setData(ByteString.copyFromUtf8("memo-" + n)))
                 .addRet(Protocol.Transaction.Result.newBuilder()
                         .setContractRet(Protocol.Transaction.Result.contractResult.SUCCESS))
                 .build();
@@ -79,7 +80,11 @@ class CompareSourcesCommandTest {
     static TransactionInfoList infos(long n) {
         return TransactionInfoList.newBuilder().addTransactionInfo(Protocol.TransactionInfo.newBuilder()
                 .setId(ByteString.copyFrom(HEX.parseHex(String.format("%064x", n))))
-                .setBlockNumber(n).setBlockTimeStamp(1_764_000_000_000L + n * 3000).setFee(100_000)).build();
+                .setBlockNumber(n).setBlockTimeStamp(1_764_000_000_000L + n * 3000).setFee(100_000)
+                .addLog(Protocol.TransactionInfo.Log.newBuilder().setAddress(ByteString.copyFrom(new byte[20]))
+                        .addTopics(ByteString.copyFrom(HEX.parseHex(
+                                "8c5be1e5ebec7d5bd14f71427b1e84f3dd0314c0f7b2291e5b200ac8c7c3b925")))
+                        .setData(ByteString.copyFrom(HEX.parseHex(String.format("%064x", n)))))).build();
     }
 
     @BeforeEach
@@ -168,6 +173,7 @@ class CompareSourcesCommandTest {
         assertTrue(out.contains("3 个块完全一致"), out);
         assertTrue(out.contains("TransferContract=3"), out);
         assertTrue(out.contains("空消息"), "记下节点对还没有的块怎么回：" + out);
+        assertTrue(out.contains("带备注（raw_data.data）的交易 3 笔；事件日志 Transfer 0、Approval 3、其它 0 条"), out);
     }
 
     @Test
@@ -195,6 +201,23 @@ class CompareSourcesCommandTest {
         tamperBlock = s -> s.replace("\"amount\":1007", "\"amount\":1008");
         String out = run(List.of(7L), false);
         assertTrue(out.contains("value.amount：HTTP 1008，gRPC 1007"), out);
+    }
+
+    @Test
+    void aDifferentMemoIsFoundEvenThoughTheParserDoesNotReadItYet() throws Exception {
+        // 备注和非 Transfer 事件是第二层要存的；解析器还没读它们时，靠 JSON 原文比对兜住
+        String memo7 = HEX.formatHex("memo-7".getBytes(StandardCharsets.UTF_8));
+        String memo8 = HEX.formatHex("memo-8".getBytes(StandardCharsets.UTF_8));
+        tamperBlock = s -> s.replace(memo7, memo8);
+        String out = run(List.of(7L), false);
+        assertTrue(out.contains("raw_data.data：HTTP \"" + memo8 + "\"，gRPC \"" + memo7 + "\""), out);
+    }
+
+    @Test
+    void aDifferentEventTopicIsFound() throws Exception {
+        tamperInfos = s -> s.replace("8c5be1e5", "8c5be1e6");
+        String out = run(List.of(7L), false);
+        assertTrue(out.contains("回执 JSON 不同：$[0].log[0].topics[0]"), out);
     }
 
     @Test
