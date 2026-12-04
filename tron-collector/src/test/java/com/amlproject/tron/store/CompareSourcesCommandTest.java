@@ -89,7 +89,7 @@ class CompareSourcesCommandTest {
                 .setBlockNumber(n).setBlockTimeStamp(1_764_000_000_000L + n * 3000).setFee(100_000)
                 .addLog(Protocol.TransactionInfo.Log.newBuilder().setAddress(ByteString.copyFrom(new byte[20]))
                         .addTopics(ByteString.copyFrom(HEX.parseHex(
-                                "8c5be1e5ebec7d5bd14f71427b1e84f3dd0314c0f7b2291e5b200ac8c7c3b925")))
+                                "8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925")))
                         .setData(ByteString.copyFrom(HEX.parseHex(String.format("%064x", n)))))).build();
     }
 

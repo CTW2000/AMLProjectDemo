@@ -268,7 +268,7 @@ class GrpcJsonTest {
         assertEquals(memoHex, HttpJsonParser.parseTransaction(o, 0).memo(), "解析版本 2 的 memo：小写十六进制");
         assertNull(HttpJsonParser.parseTransaction(GrpcJson.transaction(base, TXID), 0).memo(), "没有备注给 null");
 
-        String approval = "8c5be1e5ebec7d5bd14f71427b1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
+        String approval = "8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
         Protocol.TransactionInfo info = Protocol.TransactionInfo.newBuilder().setId(TXID).setBlockNumber(9)
                 .addLog(Protocol.TransactionInfo.Log.newBuilder()
                         .setAddress(bytes("a614f803b6fd780986a42c78ec9c7f77e6ded13c"))

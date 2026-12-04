@@ -87,8 +87,6 @@ public final class CompareSourcesCommand {
     private long transferLogs;
     private long approvalLogs;
     private long otherLogs;
-    private static final String TRANSFER_TOPIC = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
-    private static final String APPROVAL_TOPIC = "8c5be1e5ebec7d5bd14f71427b1e84f3dd0314c0f7b2291e5b200ac8c7c3b925";
 
     /**
      * @param saveDir 不为 null 时，把每个块两边的原始数据存下来（HTTP 的 JSON、gRPC 的 protobuf 二进制），做测试样例用
@@ -420,9 +418,9 @@ public final class CompareSourcesCommand {
             for (JsonNode info : m.readTree(infosJson)) {
                 for (JsonNode log : info.path("log")) {
                     String topic0 = log.path("topics").path(0).asText("");
-                    if (topic0.equals(TRANSFER_TOPIC)) {
+                    if (topic0.equals(BlockExtractor.TRANSFER_TOPIC)) {
                         transferLogs++;
-                    } else if (topic0.equals(APPROVAL_TOPIC)) {
+                    } else if (topic0.equals(BlockExtractor.APPROVAL_TOPIC)) {
                         approvalLogs++;
                     } else {
                         otherLogs++;
