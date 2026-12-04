@@ -1,0 +1,120 @@
+{
+ "freeze": {
+  "tx": {
+   "raw_data": {
+    "ref_block_bytes": "20ee",
+    "ref_block_hash": "7b589ae25fc5be11",
+    "expiration": 1626476657510,
+    "contract": [
+     {
+      "parameter": {
+       "value": {
+        "owner_address": "410d0707963952f2fba59dd06f2b425ace40b492fe",
+        "frozen_balance": 850000000,
+        "frozen_duration": 3,
+        "resource": "ENERGY",
+        "receiver_address": "41cec84205d8bab145debe1392db7be013494cd423"
+       },
+       "type_url": "type.googleapis.com/protocol.FreezeBalanceContract"
+      },
+      "type": "FreezeBalanceContract"
+     }
+    ]
+   },
+   "signature": [
+    "86b0ed851c61931868ee8f584054c56e1921dde1240163b282ec0b865bcdb2b48d43603738870c0d46b0f364f226fb65dbdfb2af7cd0943ec048a900f94cbc1d00"
+   ],
+   "ret": [
+    {
+     "contractRet": "SUCCESS"
+    }
+   ],
+   "raw_data_hex": "0a0220ee22087b589ae25fc5be1140e6f6c08cab2f5a72080b126e0a32747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e467265657a6542616c616e6365436f6e747261637412380a15410d0707963952f2fba59dd06f2b425ace40b492fe1080f1a79503180350017a1541cec84205d8bab145debe1392db7be013494cd423",
+   "txID": "a66216003531ddaaeb217e81653dd94aee4294cd546d5d9312c639e3b8ed446c"
+  },
+  "info": {
+   "id": "a66216003531ddaaeb217e81653dd94aee4294cd546d5d9312c639e3b8ed446c",
+   "blockNumber": 32000000,
+   "blockTimeStamp": 1626474861000,
+   "contractResult": [
+    ""
+   ],
+   "receipt": {
+    "net_usage": 271
+   }
+  },
+  "header": {
+   "blockID": "0000000001e8480006c8fa55d68a1fa620f77dc1e55dc9f4a8a179910b63c691",
+   "block_header": {
+    "raw_data": {
+     "timestamp": 1626474861000,
+     "txTrieRoot": "37cf451d8c8660aeece2e0630d205767c5a82812e382b30e08139c3c428ea982",
+     "parentHash": "0000000001e847ff1f5b99623e544f88d6488785a77b17c7f86f082284e71582",
+     "number": 32000000,
+     "witness_address": "4178c842ee63b253f8f0d2955bbc582c661a078c9d",
+     "version": 21
+    },
+    "witness_signature": "cb763640387311da69da075471a9c84528ed8c8abe0316590902b85d9a6e1d1c78e428e6735d8580165de930f4743dbebe3586c001a0a1f7811937078eb3d01f00"
+   }
+  }
+ },
+ "unfreeze": {
+  "tx": {
+   "raw_data": {
+    "ref_block_bytes": "29ed",
+    "ref_block_hash": "ad6b5485b9ef088e",
+    "expiration": 1638533296656,
+    "contract": [
+     {
+      "parameter": {
+       "value": {
+        "owner_address": "410d0707963952f2fba59dd06f2b425ace40b492fe",
+        "resource": "ENERGY",
+        "receiver_address": "411c5eb0b53b28d80f170f01c3dbec54b0c72d3a73"
+       },
+       "type_url": "type.googleapis.com/protocol.UnfreezeBalanceContract"
+      },
+      "type": "UnfreezeBalanceContract"
+     }
+    ]
+   },
+   "signature": [
+    "13b706b3fbd7773df2251e8a9dd2ac5052dfcdac50009db6037d67745b6992427d110ae0092eaa6a0b12e7e44a5f8ca760738e3e1b0bcd31b16fc5778e3fa38500"
+   ],
+   "ret": [
+    {
+     "contractRet": "SUCCESS"
+    }
+   ],
+   "raw_data_hex": "0a0229ed2208ad6b5485b9ef088e4090e4c781d82f5a6c080c12680a34747970652e676f6f676c65617069732e636f6d2f70726f746f636f6c2e556e667265657a6542616c616e6365436f6e747261637412300a15410d0707963952f2fba59dd06f2b425ace40b492fe50017a15411c5eb0b53b28d80f170f01c3dbec54b0c72d3a73",
+   "txID": "eb0cf87de7c0bbe6befb87566a4e0ed7e773f251259d6a3dc2125fe455bdb741"
+  },
+  "info": {
+   "id": "eb0cf87de7c0bbe6befb87566a4e0ed7e773f251259d6a3dc2125fe455bdb741",
+   "blockNumber": 36000000,
+   "blockTimeStamp": 1638531504000,
+   "contractResult": [
+    ""
+   ],
+   "receipt": {
+    "net_usage": 265
+   },
+   "unfreeze_amount": 732000000
+  },
+  "header": {
+   "blockID": "00000000022551000c7cd247658a561742ec5ce96eb8ac79cb34843ac67d5cad",
+   "block_header": {
+    "raw_data": {
+     "timestamp": 1638531504000,
+     "txTrieRoot": "d8e451e42b7c7ed6f7fef75ff2523c11ee3da7efbcbe7808b0ec5b892ea434a2",
+     "parentHash": "00000000022550ff507c9f89c3a7bafe5727a94c224f1f4545331629d987355c",
+     "number": 36000000,
+     "witness_address": "415a27141dbd202aa1344c042b51ae541262eebfb7",
+     "version": 23
+    },
+    "witness_signature": "457b18110709964ed1241e9d1f8b243ad386c855c23f3537d9171c660b8e737c3d93753b9d0b76ec3b4d5a43e68929bf39ff5f543eb3877c71a93ca504062aff01"
+   }
+  }
+ },
+ "_about": "Real Stake 1.0 delegation txs (FreezeBalanceContract / UnfreezeBalanceContract with receiver_address), captured 2026-12-04 from api.trongrid.io java-tron HTTP (gettransactionbyid visible=false, gettransactioninfobyid, getblockbynum header). Current parser (main 3e9d0b5) keeps only type + owner for both: 0 delegation rows. Unfreeze amount is only in the receipt (unfreeze_amount)."
+}

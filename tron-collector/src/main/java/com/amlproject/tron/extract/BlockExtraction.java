@@ -17,6 +17,7 @@ import java.util.List;
  * @param unparsedLogs 没能解析、原样保存的日志（4 个 topic 的 Transfer、格式不对的 Transfer 或黑名单事件），按块内顺序
  * @param approvals    TRC20 授权事件（所有合约），按块内顺序
  * @param contractEvents 白名单里的合约事件原文（{@link ContractEvents}），按块内顺序
+ * @param otherLogs    日志目录：没进上面任何一张表的日志，只记位置和事件签名（{@link OtherLog}），按块内顺序
  * @param internalTxRecorded 数据源在这个块有没有记录内部交易。false 时「没有内部转账」不代表链上真的没有
  *                     （数据源这段历史没开 vm.saveInternalTx），阶段 2 写进 blocks 表，查询时据此区分
  * @param stats        统计
@@ -34,8 +35,20 @@ public record BlockExtraction(
         List<UnparsedLog> unparsedLogs,
         List<TokenApproval> approvals,
         List<ContractEvent> contractEvents,
+        List<OtherLog> otherLogs,
         boolean internalTxRecorded,
         ExtractionStats stats) {
+
+    /** 解析版本 2 的字段（没有日志目录）。 */
+    public BlockExtraction(long blockNumber, String blockHash, String parentHash, long blockTimeMs,
+                           List<TxSummary> transactions, List<Transfer> transfers,
+                           List<ResourceDelegation> delegations, List<AccountEvent> accountEvents,
+                           List<BlacklistEvent> blacklistEvents, List<UnparsedLog> unparsedLogs,
+                           List<TokenApproval> approvals, List<ContractEvent> contractEvents,
+                           boolean internalTxRecorded, ExtractionStats stats) {
+        this(blockNumber, blockHash, parentHash, blockTimeMs, transactions, transfers, delegations, accountEvents,
+                blacklistEvents, unparsedLogs, approvals, contractEvents, List.of(), internalTxRecorded, stats);
+    }
 
     /** 没有授权和白名单事件的块（测试用）。 */
     public BlockExtraction(long blockNumber, String blockHash, String parentHash, long blockTimeMs,
@@ -44,7 +57,7 @@ public record BlockExtraction(
                            List<BlacklistEvent> blacklistEvents, List<UnparsedLog> unparsedLogs,
                            boolean internalTxRecorded, ExtractionStats stats) {
         this(blockNumber, blockHash, parentHash, blockTimeMs, transactions, transfers, delegations, accountEvents,
-                blacklistEvents, unparsedLogs, List.of(), List.of(), internalTxRecorded, stats);
+                blacklistEvents, unparsedLogs, List.of(), List.of(), List.of(), internalTxRecorded, stats);
     }
 
     public BlockExtraction {
@@ -56,5 +69,6 @@ public record BlockExtraction(
         unparsedLogs = List.copyOf(unparsedLogs);
         approvals = List.copyOf(approvals);
         contractEvents = List.copyOf(contractEvents);
+        otherLogs = List.copyOf(otherLogs);
     }
 }

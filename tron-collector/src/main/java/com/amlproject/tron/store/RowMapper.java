@@ -5,6 +5,7 @@ import com.amlproject.tron.extract.BlacklistEvent;
 import com.amlproject.tron.extract.BlockExtraction;
 import com.amlproject.tron.extract.BlockExtractor;
 import com.amlproject.tron.extract.ContractEvent;
+import com.amlproject.tron.extract.OtherLog;
 import com.amlproject.tron.extract.ResourceDelegation;
 import com.amlproject.tron.extract.TokenApproval;
 import com.amlproject.tron.extract.Transfer;
@@ -37,27 +38,29 @@ final class RowMapper {
     /** 一个块的所有明细都在这些表里（address_transfers 由物化视图从 transfers 生成）。清理残留时逐张删。 */
     static final List<String> DETAIL_TABLES = List.of("transactions", "transfers", "address_transfers",
             "resource_delegations", "account_events", "usdt_blacklist_events", "unparsed_logs", "token_approvals",
-            "contract_events");
+            "contract_events", "other_logs");
 
     /** 写入程序直接写的明细表，按这个顺序写；blocks 最后写。 */
     static final List<String> INSERT_ORDER = List.of("transactions", "transfers", "resource_delegations",
-            "account_events", "usdt_blacklist_events", "unparsed_logs", "token_approvals", "contract_events");
+            "account_events", "usdt_blacklist_events", "unparsed_logs", "token_approvals", "contract_events",
+            "other_logs");
 
     /**
      * 程序直接写的每张表的排序键（列名，顺序同迁移脚本 V1__init.sql 的 ORDER BY）。写入前按它查重；
      * 连库测试拿它和 system.tables.sorting_key 逐表比对，改了表的排序键忘了改这里会变红。
      * address_transfers 不在这里：它由物化视图从 transfers 生成，键是 transfers 的键加地址和方向。
      */
-    static final Map<String, List<String>> SORT_KEYS = Map.of(
-            "blocks", List.of("block_number"),
-            "transactions", List.of("block_number", "tx_index"),
-            "transfers", List.of("block_number", "tx_index", "transfer_type", "log_index"),
-            "resource_delegations", List.of("receiver_address", "block_number", "tx_index"),
-            "account_events", List.of("address", "block_number", "tx_index", "event_type"),
-            "usdt_blacklist_events", List.of("address", "block_number", "tx_index", "log_index"),
-            "unparsed_logs", List.of("block_number", "tx_index", "log_index"),
-            "token_approvals", List.of("owner", "token", "block_number", "tx_index", "log_index"),
-            "contract_events", List.of("topic0", "contract", "block_number", "tx_index", "log_index"));
+    static final Map<String, List<String>> SORT_KEYS = Map.ofEntries(
+            Map.entry("blocks", List.of("block_number")),
+            Map.entry("transactions", List.of("block_number", "tx_index")),
+            Map.entry("transfers", List.of("block_number", "tx_index", "transfer_type", "log_index")),
+            Map.entry("resource_delegations", List.of("receiver_address", "block_number", "tx_index", "seq")),
+            Map.entry("account_events", List.of("address", "block_number", "tx_index", "event_type")),
+            Map.entry("usdt_blacklist_events", List.of("address", "block_number", "tx_index", "log_index")),
+            Map.entry("unparsed_logs", List.of("block_number", "tx_index", "log_index")),
+            Map.entry("token_approvals", List.of("owner", "token", "block_number", "tx_index", "log_index")),
+            Map.entry("contract_events", List.of("topic0", "contract", "block_number", "tx_index", "log_index")),
+            Map.entry("other_logs", List.of("topic0", "contract", "block_number", "tx_index", "log_index")));
 
     private static final JsonNodeFactory F = JsonNodeFactory.instance;
     private static final Pattern HASH = Pattern.compile("[0-9a-f]{64}");
@@ -117,7 +120,10 @@ final class RowMapper {
                         .put("resource", d.resource())
                         .put("balance_sun", d.balanceSun())
                         .put("lock", d.lock())
-                        .put("lock_period", d.lockPeriod()));
+                        .put("lock_period", d.lockPeriod())
+                        .put("seq", d.seq())
+                        .put("via_contract", d.viaContract())
+                        .put("stake_version", d.stakeVersion()));
             }
             for (AccountEvent e : b.accountEvents()) {
                 ObjectNode row = locate(n, time, e.txHash(), e.txIndex())
@@ -162,6 +168,22 @@ final class RowMapper {
                 row.set("topics", strings(e.topics()));
                 row.put("data", e.data());
                 detail.get("contract_events").add(row);
+            }
+            for (OtherLog l : b.otherLogs()) {
+                if (l.txIndex() < 0 || l.logIndex() < 0) {
+                    throw new IllegalStateException("块 " + n + " 日志目录的序号是负数");
+                }
+                if (!l.topic0().isEmpty()) {
+                    hash(l.topic0(), "事件 topic0", n);
+                }
+                // 不存交易哈希：按块号和交易序号能在 transactions 里查到，十亿行能省几十 GB
+                detail.get("other_logs").add(F.objectNode()
+                        .put("block_number", n)
+                        .put("block_time", time)
+                        .put("tx_index", l.txIndex())
+                        .put("log_index", l.logIndex())
+                        .put("contract", l.contract())
+                        .put("topic0", l.topic0()));
             }
             blocks.add(F.objectNode()
                     .put("block_number", n)

@@ -17,6 +17,8 @@ import com.amlproject.tron.node.model.contract.TransferAssetContract;
 import com.amlproject.tron.node.model.contract.TransferContract;
 import com.amlproject.tron.node.model.contract.TriggerSmartContract;
 import com.amlproject.tron.node.model.contract.UnDelegateResourceContract;
+import com.amlproject.tron.node.model.contract.FreezeBalanceContract;
+import com.amlproject.tron.node.model.contract.UnfreezeBalanceContract;
 import com.amlproject.tron.node.model.contract.UnfreezeBalanceV2Contract;
 import com.fasterxml.jackson.databind.JsonNode;
 
@@ -144,6 +146,10 @@ public final class HttpJsonParser {
                     resource(v));
             case "UnfreezeBalanceV2Contract" -> new UnfreezeBalanceV2Contract(owner,
                     v.path("unfreeze_balance").asLong(0), resource(v));
+            case "FreezeBalanceContract" -> new FreezeBalanceContract(owner, v.path("frozen_balance").asLong(0),
+                    v.path("frozen_duration").asLong(0), resource(v), text(v, "receiver_address"));
+            case "UnfreezeBalanceContract" -> new UnfreezeBalanceContract(owner, resource(v),
+                    text(v, "receiver_address"));
             case "AccountPermissionUpdateContract" -> new AccountPermissionUpdateContract(owner,
                     v.has("owner") ? permission(v.get("owner")) : null, permissions(v.path("actives")), v.toString());
             default -> new OtherContract(type, owner, v.isMissingNode() ? null : v.toString());

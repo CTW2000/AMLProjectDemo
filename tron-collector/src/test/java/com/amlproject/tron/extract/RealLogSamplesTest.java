@@ -112,4 +112,26 @@ class RealLogSamplesTest {
         assertEquals(sample.path("visible_true").path("data").asText(), parsed.memo(),
                 "visible=true 和 false 下备注原文一样，换参数也不会存成两种样子");
     }
+
+    /**
+     * 解析版本 3 的日志目录：同一笔交易里没进任何表的事件各记一行，进了表的不重复记。
+     * JustLend 租能量那笔里不在白名单的 RentIndex、OrderIndex 类事件，LayerZero 那笔里的手续费事件，都该在目录里。
+     */
+    @Test
+    void eventsOutsideEveryTableAreListedInTheDirectory() {
+        for (String sample : List.of("layerzero_oft_usdt0_send", "justlend_energy_rent", "justlend_energy_return")) {
+            BlockExtraction r = extract(sample);
+            JsonNode logs = SAMPLES.path(sample).path("info").path("log");
+            int stored = r.transfers().size() + r.approvals().size() + r.contractEvents().size()
+                    + r.unparsedLogs().size() + r.blacklistEvents().size();
+            assertEquals(logs.size(), stored + r.otherLogs().size(), sample + "：每条日志恰好进一个地方");
+            for (OtherLog l : r.otherLogs()) {
+                JsonNode raw = logs.get(l.logIndex());
+                String topic0 = raw.path("topics").size() == 0 ? "" : raw.path("topics").get(0).asText();
+                assertEquals(topic0.toLowerCase(java.util.Locale.ROOT), l.topic0(), sample);
+                assertTrue(!ContractEvents.ALLOWLIST.containsKey(l.topic0()), sample);
+            }
+            assertTrue(!r.otherLogs().isEmpty(), sample + "：样本里有白名单外的事件");
+        }
+    }
 }

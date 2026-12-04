@@ -103,6 +103,16 @@ Flyway 在 ClickHouse 上也没有锁，所以要守几条规矩（第一条 Fly
   白名单在代码里（`ContractEvents.ALLOWLIST`），改它也算改解析规则。
 - `blocks.extractor_version`：写这个块时的解析版本。加这一列之前写的块是 1。
 
+解析版本 3（2026-12-04）新增：
+- `resource_delegations` 多了两种来源：老式质押（Stake 1.0 的 FreezeBalance / UnfreezeBalance 带接收方，
+  收回的数量取回执的 `unfreeze_amount`），和合约执行时代理（内部交易 delegateResourceOf*、unDelegateResourceOf*、
+  freezeFor*、unfreezeFor*，出借方是合约）。新列 `seq`（0 = 交易本身，k = 第 k 条内部交易，进排序键）、
+  `via_contract`、`stake_version`（1 = 老式，2 = Stake 2.0）。
+- `other_logs`（日志目录）：上面哪张表都没进的日志（含匿名事件）各一行，只记块号、交易序号、日志序号、合约、topic0，
+  不存参数和交易哈希。以后要用白名单外的事件时，按它查出交易、只补拉这些回执。
+
+`ExtractorVersionGuardTest` 对全部真实样本的解析输出算指纹：改了规则忘了升 `BlockExtractor.VERSION` 会变红。
+
 解析规则一改（输出会变的改动：新表、新列、新白名单、改解析），就把 `BlockExtractor.VERSION` 加 1，
 上线后用 `refresh` 把按旧规则写的块变回「没写过」，回填会把它们当缺口按新规则重写：
 

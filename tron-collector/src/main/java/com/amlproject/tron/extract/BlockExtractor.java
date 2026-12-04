@@ -14,7 +14,9 @@ import com.amlproject.tron.node.model.contract.AccountPermissionUpdateContract;
 import com.amlproject.tron.node.model.contract.Contract;
 import com.amlproject.tron.node.model.contract.CreateSmartContract;
 import com.amlproject.tron.node.model.contract.DelegateResourceContract;
+import com.amlproject.tron.node.model.contract.FreezeBalanceContract;
 import com.amlproject.tron.node.model.contract.FreezeBalanceV2Contract;
+import com.amlproject.tron.node.model.contract.UnfreezeBalanceContract;
 import com.amlproject.tron.node.model.contract.OtherContract;
 import com.amlproject.tron.node.model.contract.TransferAssetContract;
 import com.amlproject.tron.node.model.contract.TransferContract;
@@ -46,10 +48,13 @@ import java.util.TreeMap;
  *       跳过被回滚的（rejected）和金额为 0 的（只是调用，没转钱）。质押、代理等资源操作也会以内部交易的形式出现
  *       （节点开了 vm.saveFeaturedInternalTx 时），它们的金额不是转账，只计数。</li>
  *   <li><b>关系数据</b>（也只来自成功的交易）：资源代理和收回、账户激活（AccountCreateContract）和权限变更、
- *       真 USDT 合约发出的黑名单事件。</li>
+ *       真 USDT 合约发出的黑名单事件。资源代理有三种来源：Stake 2.0 的代理交易、老式质押（FreezeBalance /
+ *       UnfreezeBalance 带接收方，收回的数量在回执的 unfreeze_amount），以及合约执行时代理（内部交易
+ *       delegateResourceOf*、unDelegateResourceOf*、freezeFor*、unfreezeFor*，出借方是合约）。</li>
  *   <li><b>授权：</b>任何合约发出的 Approval(owner, spender, value) 进 {@link TokenApproval}，额度为 0（撤销）的也保留。</li>
  *   <li><b>白名单事件</b>（跨链桥、USDC 冻结等，见 {@link ContractEvents}）原样进 {@link ContractEvent}。</li>
  *   <li><b>交易备注</b>（raw_data.data）原样进交易摘要，失败的交易也带。</li>
+ *   <li><b>日志目录：</b>上面哪张表都没进的日志（含没有 topic 的匿名事件），各记一行位置和事件签名，进 {@link OtherLog}。</li>
  *   <li><b>没解析的日志原样保存：</b>4 个 topic 的 Transfer 或 Approval（一般是 NFT）、格式不对的 Transfer、Approval
  *       或黑名单事件，进 {@link UnparsedLog}，以后能重新解析。</li>
  * </ol>
@@ -63,9 +68,10 @@ public final class BlockExtractor {
      * 解析规则的版本号，写进 blocks.extractor_version。同一个块，版本号相同，解析出来的行就一样。
      * <b>改了会改变输出的规则（多存一类数据、白名单变了、字段含义变了）就加 1</b>，之后用 refresh 命令把旧版本的块
      * 撤销提交，回填会按新规则重写它们。
-     * 1 = 2026-12-04 之前（库里这一列的默认值）；2 = 加了授权事件、交易备注、白名单事件。
+     * 1 = 2026-12-04 之前（库里这一列的默认值）；2 = 加了授权事件、交易备注、白名单事件；
+     * 3 = 加了老式质押代理、合约执行时的代理、日志目录。
      */
-    public static final int VERSION = 2;
+    public static final int VERSION = 3;
 
     /** Transfer(address,address,uint256) 事件签名的 Keccak-256 哈希，所有 TRC20/ERC20 代币都一样。 */
     public static final String TRANSFER_TOPIC = "ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
@@ -150,7 +156,8 @@ public final class BlockExtractor {
             mainTransfers(ctx, tx.contract(), info, transfers);
             logs(ctx, info.logs(), transfers, rel, logProblems);
             internalTransfers(ctx, info.internalTransactions(), transfers, nonTransferInternals);
-            relations(ctx, tx.contract(), rel);
+            relations(ctx, tx.contract(), info, rel);
+            contractDelegations(ctx, info.internalTransactions(), rel);
         }
 
         transfers.sort(ORDER);
@@ -163,7 +170,7 @@ public final class BlockExtractor {
         }
         return new BlockExtraction(block.number(), block.blockId(), block.parentHash(), block.timestampMs(),
                 summaries, transfers, rel.delegations, rel.accountEvents, rel.blacklistEvents, rel.unparsedLogs,
-                rel.approvals, rel.contractEvents, coverage.hasInternalTx(block.number()),
+                rel.approvals, rel.contractEvents, rel.otherLogs, coverage.hasInternalTx(block.number()),
                 new ExtractionStats(byType, failed, logProblems[0], logProblems[1], unparsed, nonTransferInternals));
     }
 
@@ -175,6 +182,7 @@ public final class BlockExtractor {
         final List<UnparsedLog> unparsedLogs = new ArrayList<>();
         final List<TokenApproval> approvals = new ArrayList<>();
         final List<ContractEvent> contractEvents = new ArrayList<>();
+        final List<OtherLog> otherLogs = new ArrayList<>();
     }
 
     /** 一笔交易的定位信息，生成转账时每条都要带上。 */
@@ -219,14 +227,27 @@ public final class BlockExtractor {
             case AccountCreateContract c -> { }
             case FreezeBalanceV2Contract c -> { }
             case UnfreezeBalanceV2Contract c -> { }
+            case FreezeBalanceContract c -> { }
+            case UnfreezeBalanceContract c -> { }
             case AccountPermissionUpdateContract c -> { }
             case OtherContract c -> { }
         }
     }
 
-    /** 资源代理、激活、改权限：交易本体里就有，不用看回执。 */
-    private static void relations(Ctx ctx, Contract contract, Relations out) {
+    /** 资源代理、激活、改权限：交易本体里就有；只有老式解除质押收回多少要看回执。 */
+    private static void relations(Ctx ctx, Contract contract, TransactionInfo info, Relations out) {
         switch (contract) {
+            // 老式质押带接收方 = 代理。不带接收方（或接收方就是自己）是给自己质押，不是关系数据
+            case FreezeBalanceContract c when isDelegation(c.ownerAddress(), c.receiverAddress()) ->
+                    out.delegations.add(new ResourceDelegation(ctx.blockNumber(), ctx.blockTimeMs(), ctx.txHash(),
+                            ctx.txIndex(), true, required(c.ownerAddress(), "出借方", ctx),
+                            required(c.receiverAddress(), "借用方", ctx), c.resource(),
+                            nonNegative(c.frozenBalance(), ctx), false, 0, 0, false, 1));
+            case UnfreezeBalanceContract c when isDelegation(c.ownerAddress(), c.receiverAddress()) ->
+                    out.delegations.add(new ResourceDelegation(ctx.blockNumber(), ctx.blockTimeMs(), ctx.txHash(),
+                            ctx.txIndex(), false, required(c.ownerAddress(), "出借方", ctx),
+                            required(c.receiverAddress(), "借用方", ctx), c.resource(), unfreezeAmount(info, ctx),
+                            false, 0, 0, false, 1));
             case DelegateResourceContract c -> out.delegations.add(new ResourceDelegation(ctx.blockNumber(),
                     ctx.blockTimeMs(), ctx.txHash(), ctx.txIndex(), true, required(c.ownerAddress(), "出借方", ctx),
                     required(c.receiverAddress(), "借用方", ctx), c.resource(), nonNegative(c.balance(), ctx),
@@ -320,6 +341,7 @@ public final class BlockExtractor {
             Log log = logs.get(i);
             List<String> topics = log.topics();
             if (topics.isEmpty()) {
+                otherLog(ctx, i, log, "", rel); // 匿名事件（LOG0）：没有签名可认
                 continue;
             }
             String topic0 = strip0x(topics.get(0)).toLowerCase(Locale.ROOT);
@@ -338,8 +360,16 @@ public final class BlockExtractor {
                 } else if (!APPROVAL_TOPIC.equals(topic0)) {
                     rel.unparsedLogs.add(unparsed(ctx, i, log, UnparsedLog.Reason.USDT_OTHER));
                 }
+            } else {
+                otherLog(ctx, i, log, topic0, rel);
             }
         }
+    }
+
+    private static void otherLog(Ctx ctx, int i, Log log, String topic0, Relations rel) {
+        String contract = lenientBase58(log.address());
+        rel.otherLogs.add(new OtherLog(ctx.blockNumber(), ctx.blockTimeMs(), ctx.txIndex(), i,
+                contract != null ? contract : (log.address() == null ? "" : log.address()), topic0));
     }
 
     private static void trc20Transfer(Ctx ctx, int i, Log log, List<Transfer> out, Relations rel, int[] problems) {
@@ -503,6 +533,8 @@ public final class BlockExtractor {
             case UnDelegateResourceContract t -> t.receiverAddress();
             case AccountCreateContract t -> t.accountAddress();
             case FreezeBalanceV2Contract t -> null;
+            case FreezeBalanceContract t -> t.receiverAddress();
+            case UnfreezeBalanceContract t -> t.receiverAddress();
             case UnfreezeBalanceV2Contract t -> null;
             case AccountPermissionUpdateContract t -> null;
             case OtherContract t -> null;
@@ -518,6 +550,95 @@ public final class BlockExtractor {
     }
 
     /** 转账里的地址必须存在且合法，否则这条数据有问题，宁可让整块失败重试，也不写残缺数据。 */
+    /** 有接收方、而且不是自己：这次质押或解除是代理给别人的。地址格式不对时交给 required 报错。 */
+    private static boolean isDelegation(String ownerHex, String receiverHex) {
+        if (receiverHex == null || receiverHex.isEmpty()) {
+            return false;
+        }
+        String owner = lenientBase58(ownerHex);
+        String receiver = lenientBase58(receiverHex);
+        return owner == null || receiver == null || !owner.equals(receiver);
+    }
+
+    /**
+     * 老式解除质押收回的数量：交易里没有，只在回执的 unfreeze_amount。成功的收回一定大于 0；
+     * 缺了就让这个块失败重试，不写一个猜出来的 0。
+     */
+    private static long unfreezeAmount(TransactionInfo info, Ctx ctx) {
+        long amount = 0;
+        if (info.extraFieldsJson() != null) {
+            try {
+                amount = EXTRA_READER.readTree(info.extraFieldsJson()).path("unfreeze_amount").asLong(0);
+            } catch (java.io.IOException e) {
+                throw new IllegalStateException(ctx.where() + "：回执的特有字段不是 JSON", e);
+            }
+        }
+        if (amount <= 0) {
+            throw new IllegalStateException(ctx.where() + "：老式解除代理成功了，回执里却没有收回数量 unfreeze_amount");
+        }
+        return amount;
+    }
+
+    private static final com.fasterxml.jackson.databind.ObjectMapper EXTRA_READER =
+            new com.fasterxml.jackson.databind.ObjectMapper();
+
+    /** 合约执行时代理的一种内部交易：是代理还是收回、属于哪一版质押。 */
+    record DelegationNote(boolean delegate, int stakeVersion) {
+    }
+
+    /** 合约执行时代理的内部交易：note 前缀 → 种类。后缀是资源名，见 {@link #CONTRACT_RESOURCES}。前缀互不包含。 */
+    static final Map<String, DelegationNote> CONTRACT_DELEGATION_NOTES = Map.of(
+            "delegateResourceOf", new DelegationNote(true, 2),
+            "unDelegateResourceOf", new DelegationNote(false, 2),
+            "freezeFor", new DelegationNote(true, 1),
+            "unfreezeFor", new DelegationNote(false, 1));
+
+    /** java-tron Program.convertResourceToString 的输出 → 表里的资源名。TronPower 只能给自己质押，成功的代理里不会出现。 */
+    static final Map<String, String> CONTRACT_RESOURCES = Map.of("Energy", "ENERGY", "Bandwidth", "BANDWIDTH");
+
+    /**
+     * 合约执行时代理（java-tron Program.java 的 delegateResource、unDelegateResource、freeze、unfreeze）。
+     * 内部交易的 caller 是合约自己（出借方），transferTo 是借用方，金额是代理或收回的质押数量
+     * （unfreezeFor 是执行后实际收回的数量）。执行失败的会标成 rejected，跳过。
+     * freezeFor / unfreezeFor 的接收方就是合约自己时是给自己质押，不算代理。
+     * seq = 在回执内部交易列表里的下标 + 1（被跳过的也占号），同一笔交易里的多条代理靠它区分。
+     */
+    private static void contractDelegations(Ctx ctx, List<InternalTransaction> internals, Relations out) {
+        for (int i = 0; i < internals.size(); i++) {
+            InternalTransaction it = internals.get(i);
+            String note = it.note();
+            if (it.rejected() || note == null) {
+                continue;
+            }
+            for (Map.Entry<String, DelegationNote> e : CONTRACT_DELEGATION_NOTES.entrySet()) {
+                if (!note.startsWith(e.getKey())) {
+                    continue;
+                }
+                String resource = CONTRACT_RESOURCES.get(note.substring(e.getKey().length()));
+                if (resource == null) {
+                    throw new IllegalStateException(ctx.where() + "：第 " + i + " 条内部交易「" + note
+                            + "」成功了，资源类型却不认识");
+                }
+                String owner = required(it.callerAddress(), "代理的合约", ctx);
+                String receiver = required(it.transferToAddress(), "借用方", ctx);
+                DelegationNote kind = e.getValue();
+                if (kind.stakeVersion() == 1 && owner.equals(receiver)) {
+                    break; // 合约给自己质押
+                }
+                long amount = 0;
+                for (CallValue cv : it.callValues()) {
+                    if (cv.tokenId() == null || cv.tokenId().isEmpty()) {
+                        amount += nonNegative(cv.amount(), ctx);
+                    }
+                }
+                out.delegations.add(new ResourceDelegation(ctx.blockNumber(), ctx.blockTimeMs(), ctx.txHash(),
+                        ctx.txIndex(), kind.delegate(), owner, receiver, resource, amount, false, 0, i + 1, true,
+                        kind.stakeVersion()));
+                break;
+            }
+        }
+    }
+
     private static String required(String hex, String what, Ctx ctx) {
         if (hex == null) {
             throw new IllegalStateException(ctx.where() + "：缺少" + what + "地址");

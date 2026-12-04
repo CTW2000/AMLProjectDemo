@@ -4,6 +4,7 @@ import com.amlproject.tron.extract.AccountEvent;
 import com.amlproject.tron.extract.BlacklistEvent;
 import com.amlproject.tron.extract.BlockExtraction;
 import com.amlproject.tron.extract.ContractEvent;
+import com.amlproject.tron.extract.OtherLog;
 import com.amlproject.tron.extract.TokenApproval;
 import com.amlproject.tron.extract.BlockExtractor;
 import com.amlproject.tron.extract.ExtractionStats;
@@ -149,6 +150,8 @@ final class StoreFixtures {
                 List.of(new ContractEvent(number, timeMs, tx2, 2, 7, C, "OFTSent",
                         "85496b760a4b7f8d66384b9df21b381f5d1b1e79f229a47aaf4c232edc2fe59a",
                         List.of("85496b760a4b7f8d66384b9df21b381f5d1b1e79f229a47aaf4c232edc2fe59a", "ab"), "0123")),
+                List.of(new OtherLog(number, timeMs, 2, 8, C,
+                        "1ab700d4ced0c005b164c0f789fd09fcbb0156d4c2041b8a3bfbcd961cd15600")),
                 true, emptyStats());
     }
 
